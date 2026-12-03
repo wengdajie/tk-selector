@@ -152,7 +152,7 @@ function runYtdlp(bin, url, dest, proxy) {
 }
 
 /** 下载到临时文件；调用方负责 cleanup */
-async function downloadVideo(video) {
+async function downloadVideo(video, { region } = {}) {
   if (!video?.video_id) throw Object.assign(new Error('缺少 video_id'), { status: 400 });
   const url = pageUrl(video);
   const tmpDir = path.join(config.dataDir, 'tmp');
@@ -164,7 +164,7 @@ async function downloadVideo(video) {
   // 1) Kalodata 官方 CDN：境内可直连，配了 Key 就能用，无需梯子/解析接口
   if (cfg.apiKey) {
     try {
-      const src = await kalodata.videoUrl(video.video_id);
+      const src = await kalodata.videoUrl(video.video_id, region);
       await fetchToFile(src.url, dest);
       return { file: dest, via: 'kalodata' };
     } catch (e) { lastErr = e; }
@@ -200,13 +200,13 @@ const videoCacheDir = path.join(config.dataDir, 'cache', 'rank-video');
 const coverCacheDir = path.join(config.dataDir, 'cache', 'rank-cover');
 
 /** 在线播放用的缓存片：同一视频 2 小时内只下载一次，支持 Range 拖动 */
-async function ensureCachedVideo(video, ttlMs = 2 * 3600 * 1000) {
+async function ensureCachedVideo(video, { region, ttlMs = 2 * 3600 * 1000 } = {}) {
   const file = path.join(videoCacheDir, `${safeId(video.video_id)}.mp4`);
   try {
     const st = fs.statSync(file);
     if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
   } catch { /* 未缓存 */ }
-  const out = await downloadVideo(video);
+  const out = await downloadVideo(video, { region });
   fs.mkdirSync(videoCacheDir, { recursive: true });
   try {
     fs.renameSync(out.file, file);
@@ -241,7 +241,7 @@ function withCoverSlot(fn) {
  * 封面：用视频首帧生成（下载缓存片 → ffmpeg 抽帧），24 小时复用。
  * 这样只要 Kalodata Key 能用，封面就不依赖 TikTok 或解析接口。
  */
-async function ensureCover(video, ttlMs = 24 * 3600 * 1000) {
+async function ensureCover(video, { region, ttlMs = 24 * 3600 * 1000 } = {}) {
   return withCoverSlot(async () => {
     const file = path.join(coverCacheDir, `${safeId(video.video_id)}.jpg`);
     try {
@@ -249,7 +249,7 @@ async function ensureCover(video, ttlMs = 24 * 3600 * 1000) {
       if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
     } catch { /* 未缓存 */ }
 
-    const videoFile = await ensureCachedVideo(video);
+    const videoFile = await ensureCachedVideo(video, { region });
     fs.mkdirSync(coverCacheDir, { recursive: true });
     const ok = await media.thumbnail(videoFile, file, 0);
     if (!ok) throw Object.assign(new Error('封面抽帧失败'), { status: 404 });

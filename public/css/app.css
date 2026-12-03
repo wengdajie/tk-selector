@@ -2290,3 +2290,37 @@ select { appearance: none; cursor: pointer; }
   background: #0b0d14; color: #9aa3b5; font-size: 12px;
   border-radius: 10px; pointer-events: none; text-align: center; padding: 16px;
 }
+
+/* ================= v1.18 站点切换 + 播放器适配 ================= */
+.rank-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.rank-head-hint { font-size: 10.5px; color: var(--tx3); }
+.region-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 34px; padding: 0 12px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel);
+  color: var(--tx); font-size: 12px; font-weight: 600;
+  transition: border-color .15s, background .15s;
+}
+.region-btn:hover { border-color: var(--brand); }
+.region-flag { width: 22px; height: 16px; border-radius: 3px; object-fit: cover; flex: none; box-shadow: 0 0 0 1px rgba(127,127,127,.25); }
+.region-code { font-size: 10px; color: var(--tx3); font-weight: 500; }
+.region-caret { font-style: normal; font-size: 10px; color: var(--tx3); margin-left: 2px; }
+.region-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.region-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px; border-radius: 9px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel-2);
+  color: var(--tx2); font-size: 11.5px; text-align: left;
+}
+.region-item:hover { border-color: var(--brand); color: var(--tx); }
+.region-item.on { border-color: var(--brand); background: var(--brand-soft, var(--panel-2)); color: var(--brand); }
+.region-item span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.region-item em { font-style: normal; font-size: 9.5px; color: var(--tx3); }
+@media (max-width: 720px) {
+  .region-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* 弹窗里给操作按钮留出空间，避免被裁掉 */
+.kt-player-video { max-height: 56vh; }
+.kt-player-frame { height: min(56vh, 520px); }
+.kt-player-acts { position: sticky; bottom: 0; background: var(--panel); padding: 8px 0 2px; }

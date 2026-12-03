@@ -1,8 +1,7 @@
 'use strict';
 /**
  * TikTok 视频榜单（Kalodata）：
- *   GET  /api/rank/videos              首页读取缓存
- *   POST /api/rank/refresh             管理员立即刷新
+ *   GET  /api/rank/videos              读取缓存（?region=US，缺缓存时后台预热）
  *   GET  /api/settings/kalodata        读取配置（Key 打码）
  *   PUT  /api/settings/kalodata        保存配置
  *   POST /api/settings/kalodata/test   测试连接
@@ -54,26 +53,28 @@ const keyOf = cfg => {
   };
 };
 
-/** 榜单快照附上下载通道状态：前端据此决定用服务端代理播放还是 TikTok 官方播放器 */
-const snapshotWithDownload = () => ({ ...kalodata.getSnapshot(), download: downloadState(settings.getKalodata()) });
+/** 站点参数：?region=US / body.region；非法值回退默认站点 */
+const regionOf = req => {
+  const raw = String(req.query?.region || req.body?.region || '').toUpperCase();
+  return kalodata.REGIONS.includes(raw) ? raw : '';
+};
 
-/** 首页榜单：只读缓存；没配置或没缓存时给出明确状态，不阻塞页面 */
-r.get('/rank/videos', requireUser, async (req, res) => {
-  const snap = snapshotWithDownload();
-  if (snap.configured && !snap.ready && !snap.refreshing) {
-    // 首次打开：后台拉一次，前端稍后自己再取
-    kalodata.refreshAll({ reason: 'first-view' }).catch(e => console.warn('[kalodata] 首次刷新失败:', e.message));
-  }
-  res.json(snap);
+/** 榜单快照附上下载通道状态：前端据此决定用服务端代理播放还是 TikTok 官方播放器 */
+const snapshotWithDownload = region => ({
+  ...kalodata.getSnapshot(region),
+  download: downloadState(settings.getKalodata()),
 });
 
-r.post('/rank/refresh', requireUser, requireAdmin, async (req, res) => {
-  try {
-    const result = await kalodata.refreshAll({ reason: `manual:${req.user.name}` });
-    res.json({ ...result, snapshot: snapshotWithDownload() });
-  } catch (e) {
-    res.status(e.status || 500).json({ error: e.message || '刷新失败' });
+/** 榜单读取：只读缓存；该站点没缓存时后台预热一次（没有手动刷新入口，避免刷额度） */
+r.get('/rank/videos', requireUser, async (req, res) => {
+  const region = regionOf(req);
+  const snap = snapshotWithDownload(region);
+  // 没有缓存，或已超过设置的刷新间隔：后台按站点预热（页面上没有手动刷新入口）
+  if (snap.configured && !snap.refreshing && (!snap.ready || snap.stale)) {
+    kalodata.refreshAll({ reason: 'region-view', region: snap.region })
+      .catch(e => console.warn('[kalodata] 站点预热失败:', e.message));
   }
+  res.json(snap);
 });
 
 /* ---------------- 设置 ---------------- */
@@ -168,12 +169,11 @@ r.put('/settings/kalodata', requireUser, requireAdmin, (req, res) => {
   for (const [key, value] of Object.entries(toSave)) settings.set(key, value, req.user.id);
   console.log(`[settings] ${req.user.name} 更新 Kalodata 榜单配置: ${Object.keys(toSave).join(', ')}`);
 
-  // 保存后如果条件齐了，后台预热一次（不阻塞保存响应）
+  // 不在这里主动刷新（省积分）：标记缓存过期，下一次打开榜单或定时任务到达时按新配置预热
+  const affectsRanking = Object.keys(toSave).some(k =>
+    ['kalodata_api_key', 'kalodata_region', 'kalodata_currency', 'kalodata_language', 'kalodata_days', 'kalodata_categories'].includes(k));
+  if (affectsRanking) kalodata.invalidateConfig();
   const cfg = settings.getKalodata();
-  if (cfg.apiKey && cfg.categories.some(c => c.id)) {
-    kalodata.refreshAll({ reason: 'after-save' }).catch(e => console.warn('[kalodata] 保存后刷新失败:', e.message));
-  }
-
   const snap = kalodata.getSnapshot();
   res.json({
     ok: true,
@@ -209,7 +209,7 @@ r.post('/rank/categories/resolve', requireUser, requireAdmin, async (req, res) =
 /** 批量补详情（销量 / GPM / 单次成交 / 逐日趋势）；只在打开榜单时按需调用，6 小时缓存 */
 r.post('/rank/details', requireUser, async (req, res) => {
   try {
-    const items = await kalodata.getDetails(req.body?.ids);
+    const items = await kalodata.getDetails(req.body?.ids, regionOf(req));
     res.json({ items });
   } catch (e) {
     res.status(e.status || 502).json({ error: e.message || '详情拉取失败' });
@@ -218,10 +218,11 @@ r.post('/rank/details', requireUser, async (req, res) => {
 
 /** 封面：解析接口返回 cover 时落盘缓存；没有解析接口则 404，前端用占位图 */
 r.get('/rank/videos/:videoId/cover', requireUser, async (req, res) => {
-  const v = kalodata.findCachedVideo(req.params.videoId);
+  const region = regionOf(req);
+  const v = kalodata.findCachedVideo(req.params.videoId, region);
   if (!v) return res.status(404).json({ error: '榜单里找不到这条视频' });
   try {
-    const file = await tiktokdl.ensureCover(v);
+    const file = await tiktokdl.ensureCover(v, { region });
     res.setHeader('Cache-Control', 'private, max-age=86400');
     res.sendFile(file);
   } catch (e) {
@@ -231,10 +232,11 @@ r.get('/rank/videos/:videoId/cover', requireUser, async (req, res) => {
 
 /** 在线播放：服务端缓存成片后用 Range 流式返回，不依赖浏览器直连 TikTok */
 r.get('/rank/videos/:videoId/play', requireUser, async (req, res) => {
-  const v = kalodata.findCachedVideo(req.params.videoId);
+  const region = regionOf(req);
+  const v = kalodata.findCachedVideo(req.params.videoId, region);
   if (!v) return res.status(404).json({ error: '榜单里找不到这条视频' });
   try {
-    const file = await tiktokdl.ensureCachedVideo(v);
+    const file = await tiktokdl.ensureCachedVideo(v, { region });
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.sendFile(file);
   } catch (e) {
@@ -247,11 +249,12 @@ r.get('/rank/videos/:videoId/play', requireUser, async (req, res) => {
 
 /** 一键下载：服务端取流后以附件形式回给浏览器（GET 便于 <a download> 与令牌鉴权） */
 r.get('/rank/videos/:videoId/download', requireUser, async (req, res) => {
-  const v = kalodata.findCachedVideo(req.params.videoId);
-  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频，请先刷新榜单' });
+  const region = regionOf(req);
+  const v = kalodata.findCachedVideo(req.params.videoId, region);
+  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频' });
   let file = '';
   try {
-    const out = await tiktokdl.downloadVideo(v);
+    const out = await tiktokdl.downloadVideo(v, { region });
     file = out.file;
     res.setHeader('X-Download-Via', out.via);
     res.download(file, tiktokdl.fileNameOf(v), err => {
@@ -267,11 +270,12 @@ r.get('/rank/videos/:videoId/download', requireUser, async (req, res) => {
 
 /** 转存素材库：下载后直接入库（space=library，source=rank） */
 r.post('/rank/videos/:videoId/save', requireUser, async (req, res) => {
-  const v = kalodata.findCachedVideo(req.params.videoId);
-  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频，请先刷新榜单' });
+  const region = regionOf(req);
+  const v = kalodata.findCachedVideo(req.params.videoId, region);
+  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频' });
   let file = '';
   try {
-    const out = await tiktokdl.downloadVideo(v);
+    const out = await tiktokdl.downloadVideo(v, { region });
     file = out.file;
     const { video, duplicate } = await ingest({
       srcPath: file,

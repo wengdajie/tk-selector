@@ -167,18 +167,23 @@ const kaloMock = http.createServer((req, res) => {
 
     if (req.url.endsWith('/video/rank')) {
       kaloCalls.push({ type: 'video', body, at: Date.now() });
+      const reg = body.region || 'US';
       const cat = body.category_ids?.[0] || '';
-      return reply(200, {
-        success: true,
-        data: [
-          { video_id: `v-${cat}-1`, video_title: `热销视频 ${cat}`, belonged_creator_handle: 'creatorA',
-            revenue: 1234.5, views: 250000, digg_count: 15000, revenue_growth_rate: 15.5, ad: 0,
-            publish_date: '2026/11/20 10:00:00' },
-          { video_id: `v-${cat}-2`, video_title: `第二条 ${cat}`, belonged_creator_handle: 'creatorB',
-            revenue: 900, views: 120000, digg_count: 8000, revenue_growth_rate: -3.2, ad: 1,
-            publish_date: '2026/11/21 11:00:00' },
-        ],
-      });
+      const page = Number(body.page_number) || 1;
+      const size = Number(body.page_size) || 10;
+      const n = page <= 2 ? size : 0;   // 每个类目 2 页数据，第 3 页空
+      const data = Array.from({ length: n }, (_, i) => ({
+        video_id: `v-${reg}-${cat}-${page}-${i}`,
+        video_title: `热销视频 ${reg}/${cat} p${page}-${i}`,
+        belonged_creator_handle: `creator${i}`,
+        revenue: 1234.5 - i,
+        views: 250000 + i,
+        digg_count: 15000,
+        revenue_growth_rate: 15.5,
+        ad: 0,
+        publish_date: '2026/11/20 10:00:00',
+      }));
+      return reply(200, { success: true, data });
     }
     if (req.url.endsWith('/video/url')) {
       kaloCalls.push({ type: 'url', body, at: Date.now() });
@@ -274,6 +279,8 @@ const env = {
   KALODATA_API_KEY: '',
   KALODATA_DAYS: '15',
   KALODATA_REFRESH_MINUTES: '60',
+  KALODATA_PAGE_SIZE: '2',     // 测试用：每页 2 条，便于验证多页翻取
+  KALODATA_MAX_PAGES: '3',
   KALODATA_RESOLVER_URL: `http://127.0.0.1:${dlPort}/resolve?url={url}`,
   KALODATA_DOWNLOAD_PROXY: '',   // v1.9.0 默认放宽到 5 分钟（慢模型拆解不再 120s 超时）
 };
@@ -865,8 +872,6 @@ const kdDeny = await call('/settings/kalodata', { method: 'PUT', uid: opUid, bod
 ok(kdDeny.status === 403, '非管理员改榜单设置被拒', String(kdDeny.status));
 const kdNoKey = await call('/rank/videos', { uid });
 ok(kdNoKey.status === 200 && kdNoKey.data.configured === false, '未配 Key 时首页返回未配置状态');
-const kdEmpty = await call('/rank/refresh', { method: 'POST', uid });
-ok(kdEmpty.status === 200 && kdEmpty.data.ok === false && kdEmpty.data.skipped, '未配 Key 时刷新给出明确提示');
 
 const kdSave = await call('/settings/kalodata', {
   method: 'PUT', uid, body: {
@@ -899,16 +904,32 @@ ok(kdSnap?.download?.ready === true, '榜单快照带下载通道状态（前端
 ok(kdSnap?.days === 15, '统计窗口为过去 15 天', String(kdSnap?.days));
 const kdSpan = (new Date(kdSnap.to) - new Date(kdSnap.from)) / 86400000;
 ok(kdSpan === 14, '日期范围覆盖 15 个自然日（首尾差 14 天）', `${kdSnap.from}~${kdSnap.to}`);
-ok(kdSnap.categories.length === 3 && kdSnap.categories.every(c => c.items.length === 2), '三个类目各返回 2 条视频');
+ok(kdSnap.categories.length === 3 && kdSnap.categories.every(c => c.items.length === 4), '三个类目各翻页取到 4 条');
 ok(String(kdSnap.categories[0].items[0].video_title).includes('600001'), '类目分别请求，不会混成一个总榜');
 
 const vCalls = kaloCalls.filter(c => c.type === 'video');
-ok(vCalls.length >= 3, '每个类目各发一次请求', String(vCalls.length));
-const kdLast = vCalls.slice(-3);
+ok(vCalls.length >= 9, '每个类目都翻页取数', String(vCalls.length));
+ok(vCalls.some(c => c.body.page_number === 2), '会继续翻第 2 页');
+ok(vCalls.some(c => c.body.page_number === 3), '第 3 页为空才停止');
+const kdLast = vCalls.filter(c => c.body.page_number === 1).slice(-3);
+ok(kdLast.length === 3, '三个类目各有一页请求');
 ok(kdLast.every(c => c.body.date_range === `${kdSnap.from}~${kdSnap.to}`), '请求日期范围与展示一致（yyyy-MM-dd~yyyy-MM-dd）');
 ok(JSON.stringify(kdLast.map(c => c.body.category_ids?.[0])) === JSON.stringify(['600001', '600002', '600003']), '请求带对三个类目 ID', JSON.stringify(kdLast.map(c => c.body.category_ids)));
 ok(kdLast.every(c => c.body.sort_field?.field === 'revenue' && c.body.sort_field?.type === 'DESC'), '默认按成交金额降序');
-ok(kdLast.every(c => c.body.region === 'US' && c.body.currency === 'USD' && c.body.page_size === 20), 'region / 币种 / 每页条数传参正确');
+ok(kdLast.every(c => c.body.region === 'US' && c.body.currency === 'USD' && c.body.page_size === 2), 'region / 币种 / 每页条数传参正确');
+ok(kdSnap.pageSize === 2 && kdSnap.maxPages === 3, '快照带分页上限（线上默认 100 × 10 页）');
+
+/* ---- 站点切换 ---- */
+const gbFirst = await call('/rank/videos?region=GB', { uid });
+ok(gbFirst.status === 200 && gbFirst.data.region === 'GB', '可以按站点读取（?region=GB）');
+let gbSnap = gbFirst.data;
+for (let i = 0; i < 40 && !(gbSnap.ready && !gbSnap.refreshing); i++) {
+  await sleep(300);
+  gbSnap = (await call('/rank/videos?region=GB', { uid })).data;
+}
+ok(gbSnap.ready && gbSnap.categories[0].items[0].video_id.startsWith('v-GB-'), '切换站点后单独缓存，不与 US 混');
+const usAgain = await call('/rank/videos?region=US', { uid });
+ok(usAgain.data.categories[0].items[0].video_id.startsWith('v-US-'), '切回 US 仍是 US 数据');
 
 const kdResolve = await call('/rank/categories/resolve', { method: 'POST', uid });
 ok(kdResolve.status === 200, '类目自动识别可用', String(kdResolve.status));
@@ -963,7 +984,7 @@ for (let i = 0; i < 30; i++) {
   await sleep(300);
 }
 ok(!!kdBad?.categories[0]?.error, 'Key 无效时记录错误', kdBad?.categories[0]?.error || '');
-ok(kdBad?.categories[0]?.items.length === 2, '刷新失败仍保留上一次成功数据');
+ok(kdBad?.categories[0]?.items.length === 4, '刷新失败仍保留上一次成功数据');
 await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: KALO_KEY } });
 
 // Key / 解析接口 / yt-dlp 全都没有时，下载必须明确报 501，而不是假装成功

@@ -80,6 +80,7 @@ const S = {
   ai: null,
   rank: null,          // Kalodata TikTok 视频榜单缓存
   rankCat: 0,          // 当前选中的类目 tab
+  rankRegion: localStorage.getItem('tk.rank.region') || '',   // 当前站点（全员可切）
   rankDetails: {},     // video_id -> 详情（销量 / GPM / 趋势）
   rankDetailLoading: new Set(),
 };
@@ -997,13 +998,51 @@ const ktVideoUrl = v => (v.belonged_creator_handle
 
 async function loadRank() {
   $('#view').replaceChildren(skeleton(5));
+  const region = S.rankRegion || '';
   try {
-    const r = await api('/rank/videos');
+    let r = await api('/rank/videos' + (region ? `?region=${encodeURIComponent(region)}` : ''));
     S.rank = r;
-    if (S.view === 'rank') renderRankView();
+    S.rankRegion = r.region;
+    localStorage.setItem('tk.rank.region', r.region);
+    if (S.view !== 'rank') return;
+    renderRankView();
+    // 切到没缓存的站点：后台正在预热，轮询到有数据为止
+    if (r.configured && !r.ready && r.refreshing) {
+      for (let i = 0; i < 10; i++) {
+        await new Promise(res => setTimeout(res, 2500));
+        if (S.view !== 'rank' || S.rankRegion !== r.region) return;
+        const nr = await api(`/rank/videos?region=${encodeURIComponent(r.region)}`);
+        S.rank = nr;
+        renderRankView();
+        if (nr.ready || !nr.refreshing) return;
+      }
+    }
   } catch (e) {
     $('#view').replaceChildren(emptyState({ icon: '!', title: '榜单加载失败', message: e.message }));
   }
+}
+
+function setRankRegion(code) {
+  if (!code || code === S.rankRegion) return;
+  S.rankRegion = code;
+  S.rankCat = 0;
+  S.rankDetails = {};
+  localStorage.setItem('tk.rank.region', code);
+  loadRank();
+}
+
+function openRegionPicker() {
+  const regions = S.rank?.regions || [];
+  const body = el('div', { class: 'region-grid' },
+    ...regions.map(code => el('button', {
+      class: 'region-item' + (code === S.rankRegion ? ' on' : ''),
+      onclick: () => { closeModal(); setRankRegion(code); },
+    },
+      el('img', { class: 'region-flag', src: `/flags/${code.toLowerCase()}.png`, alt: '' }),
+      el('span', {}, REGION_LABEL[code] || code),
+      el('em', {}, code),
+    )));
+  openModal({ title: '选择站点', body, wide: true });
 }
 
 function renderRankView() {
@@ -1072,8 +1111,10 @@ function renderRankView() {
     }
     if (!c.items.length) {
       body.replaceChildren(el('div', { class: 'kt-empty' },
-        el('b', {}, r.refreshing ? '正在拉取数据…' : '还没有数据'),
-        el('p', {}, r.refreshing ? '首次拉取大约需要几秒，稍后刷新页面即可看到。' : '点右上角「↻ 刷新」立即拉一次，或等定时任务自动更新。')));
+        el('b', {}, r.refreshing ? '正在拉取该站点数据…' : '该站点还没有数据'),
+        el('p', {}, r.refreshing
+          ? '首次切到该站点需要预热，通常几秒到半分钟；页面会自动更新。'
+          : '数据会按设置的时间自动更新，也可以切换到已缓存的其他站点。')));
       return;
     }
     body.replaceChildren(renderRankRows(c.items, r.currency));
@@ -1081,40 +1122,35 @@ function renderRankView() {
   };
   paint();
 
-  const refreshBtn = S.user?.role === 'admin'
-    ? el('button', { class: 'btn btn-ghost sm kt-refresh', onclick: async e => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.textContent = '刷新中…';
-        try {
-          const res = await api('/rank/refresh', { method: 'POST' });
-          if (res.snapshot) S.rank = res.snapshot;
-          if (res.ok) toast('榜单已更新');
-          else toast(res.errors?.[0] || res.error || '刷新失败', 'err', 5000);
-          if (S.view === 'rank') renderRankView();
-        } catch (err) {
-          toast(err.message, 'err');
-          btn.disabled = false;
-          btn.textContent = '↻ 刷新';
-        }
-      } }, '↻ 刷新')
-    : null;
+  const regionBtn = el('button', {
+    class: 'region-btn', onclick: openRegionPicker, title: '切换站点（所有成员都可以切）',
+  },
+    el('img', { class: 'region-flag', src: `/flags/${String(r.region).toLowerCase()}.png`, alt: '' }),
+    el('span', {}, REGION_LABEL[r.region] || r.region),
+    el('span', { class: 'region-code' }, r.region),
+    el('i', { class: 'region-caret' }, '▾'),
+  );
 
   const downloadHint = r.download?.ready
     ? null
     : el('div', { class: 'kt-hint' },
-        el('span', {}, '下载 / 转存需要一条能访问 TikTok 的出口：在设置里配置「视频解析接口」，或给镜像安装 yt-dlp 并填写下载代理。'),
+        el('span', {}, '下载 / 播放走 Kalodata 视频 CDN，填好 API Key 即可；解析接口 / yt-dlp 只在兜底时使用。'),
         S.user?.role === 'admin'
           ? el('button', { class: 'btn btn-ghost sm', onclick: () => switchView('settings') }, '去配置')
           : null);
 
+  const total = cats.reduce((a, x) => a + x.items.length, 0);
   view.append(el('div', { class: 'rank-page' },
+    el('div', { class: 'rank-head' },
+      regionBtn,
+      el('span', { class: 'rank-head-hint' }, '站点对所有成员开放，数据按设置的时间自动更新'),
+    ),
     el('section', { class: 'panel-card kt-card' },
-      el('div', { class: 'kt-bar' }, tabs, el('span', { style: { flex: 1 } }), meta, refreshBtn),
+      el('div', { class: 'kt-bar' }, tabs, el('span', { style: { flex: 1 } }), meta),
       el('div', { class: 'kt-swipe' }, '← 左右滑动查看全部指标 →'),
       body,
       el('div', { class: 'kt-foot' },
-        `数据来源 Kalodata · ${r.region} · ${r.from} ~ ${r.to} · 按成交金额排序 · 每个类目 Top 10`,
+        `数据来源 Kalodata · ${r.region} · ${r.from} ~ ${r.to} · 按成交金额排序 · 共 ${total} 条（单类目最多 ${r.pageSize * r.maxPages} 条）`,
         r.lastError ? el('span', { class: 'kt-warn', title: r.lastError }, ' · 部分类目刷新异常') : null,
       )),
     downloadHint,
@@ -1126,7 +1162,7 @@ async function downloadRankVideo(v, btn) {
   btn.disabled = true;
   btn.textContent = '下载中…';
   try {
-    const res = await fetch(mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/download`));
+    const res = await fetch(mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/download?region=${encodeURIComponent(S.rankRegion)}`));
     if (!res.ok) {
       const j = await res.json().catch(() => ({}));
       throw new Error(j.error || `下载失败（HTTP ${res.status}）`);
@@ -1153,7 +1189,9 @@ async function saveRankVideo(v, btn) {
   btn.disabled = true;
   btn.textContent = '转存中…';
   try {
-    const r = await api(`/rank/videos/${encodeURIComponent(v.video_id)}/save`, { method: 'POST' });
+    const r = await api(`/rank/videos/${encodeURIComponent(v.video_id)}/save`, {
+      method: 'POST', body: { region: S.rankRegion },
+    });
     toast(r.duplicate ? '素材库里已有同一条，已跳过重复入库' : `已存入素材库：${r.video?.title || v.video_title || ''}`, 'ok', 3200);
   } catch (e) {
     toast(e.message, 'err', 7000);
@@ -1215,12 +1253,12 @@ function applyRankDetails() {
 
 async function hydrateRankDetails(items) {
   applyRankDetails();
-  const ids = items.slice(0, 10).map(v => String(v.video_id))
+  const ids = items.slice(0, 20).map(v => String(v.video_id))
     .filter(id => !S.rankDetails[id] && !S.rankDetailLoading.has(id));
   if (!ids.length) return;
   ids.forEach(id => S.rankDetailLoading.add(id));
   try {
-    const r = await api('/rank/details', { method: 'POST', body: { ids } });
+    const r = await api('/rank/details', { method: 'POST', body: { ids, region: S.rankRegion } });
     Object.assign(S.rankDetails, r.items || {});
   } catch { /* 详情不是关键路径，失败就保持占位 */ }
   finally { ids.forEach(id => S.rankDetailLoading.delete(id)); }
@@ -1232,12 +1270,12 @@ function openRankPlayer(v) {
   const id = encodeURIComponent(v.video_id);
   const overlay = el('div', { class: 'kt-player-loading' }, ready ? '正在加载视频…' : '正在加载 TikTok 播放器…');
   const media = ready
-    ? el('video', {
-        class: 'kt-player-video', controls: true, playsinline: true, preload: 'metadata',
-        src: mediaUrl(`/api/rank/videos/${id}/play`),
-        oncanplay: () => overlay.remove(),
-        onerror: () => { overlay.textContent = '视频加载失败：请检查解析接口是否可用'; },
-      })
+      ? el('video', {
+          class: 'kt-player-video', controls: true, playsinline: true, preload: 'metadata',
+          src: mediaUrl(`/api/rank/videos/${id}/play?region=${encodeURIComponent(S.rankRegion)}`),
+          oncanplay: () => overlay.remove(),
+          onerror: () => { overlay.textContent = '视频加载失败：请检查 Kalodata API Key 是否可用'; },
+        })
     : el('iframe', {
         class: 'kt-player-frame',
         src: `https://www.tiktok.com/embed/v2/${id}`,
@@ -1250,7 +1288,7 @@ function openRankPlayer(v) {
       if (overlay.isConnected) overlay.textContent = '播放器加载超时：这台设备可能访问不了 TikTok';
     }, 8000);
   }
-  const body = el('div', { class: 'kt-player' },
+  const body = el('div', { class: 'modal-body kt-player' },
     el('div', { class: 'kt-player-box' }, media, overlay),
     el('div', { class: 'kt-player-meta' },
       el('b', {}, v.video_title || '视频预览'),
@@ -1260,12 +1298,15 @@ function openRankPlayer(v) {
       ? null
       : el('p', { class: 'sethint' },
           '当前用 TikTok 官方播放器在线预览；如果一直空白，说明这台设备访问不了 TikTok。配置「视频解析接口」后会改为服务端代理播放，不依赖本机网络。'),
-    el('div', { class: 'kt-player-acts' },
+  );
+  // 操作按钮放 footer：固定在滚动区外，窗口再矮也不会被裁掉
+  openModal({
+    title: '视频预览', body, wide: true,
+    footer: [
       el('a', { class: 'btn btn-ghost sm', href: ktVideoUrl(v), target: '_blank', rel: 'noopener' }, '在 TikTok 打开'),
       el('button', { class: 'btn btn-primary sm', onclick: e => saveRankVideo(v, e.currentTarget) }, '存素材库'),
-    ),
-  );
-  openModal({ title: '视频预览', body, wide: true });
+    ],
+  });
 }
 
 function renderRankRows(items, currency) {
@@ -1281,7 +1322,7 @@ function renderRankRows(items, currency) {
     el('span', { class: 'kt-num' }, '单次成交'),
     el('span', { class: 'kt-num' }, '操作'),
   );
-  const rows = items.slice(0, 10).map((v, i) => {
+  const rows = items.map((v, i) => {
     const handle = String(v.belonged_creator_handle || '').replace(/^@/, '');
     return el('div', { class: 'kt-row kt-item', dataset: { vid: String(v.video_id) } },
       el('span', { class: 'kt-no' + (i < 3 ? ' kt-top' : '') }, String(i + 1)),
@@ -1290,11 +1331,12 @@ function renderRankRows(items, currency) {
           class: 'kt-cover', title: '在线播放',
           onclick: () => openRankPlayer(v),
         },
-          el('img', {
-            src: mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/cover`),
+          // 只为前 20 条生成封面：每条要下载原片 + ffmpeg 抽帧，全量 1000 条会打爆磁盘/CPU
+          i < 20 ? el('img', {
+            src: mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/cover?region=${encodeURIComponent(S.rankRegion)}`),
             loading: 'lazy', alt: '',
             onerror: e => e.currentTarget.remove(),
-          }),
+          }) : null,
           el('span', { class: 'kt-cover-ph' }, icon('play', 11)),
           el('em', { class: 'kt-dur', 'data-kd': 'dur' }, ''),
         ),
@@ -1947,16 +1989,6 @@ function renderKalodataPanel(d) {
     } catch (e) { flash(chip, 'high', e.message); }
   };
 
-  const refreshNow = async () => {
-    flash(lastChip, '', '刷新中…');
-    try {
-      const r = await api('/rank/refresh', { method: 'POST' });
-      if (r.ok) flash(lastChip, 'done', `已刷新：${(r.items || []).map(i => `${i.name} ${i.count}`).join(' / ')}`);
-      else flash(lastChip, 'high', r.error || r.errors?.[0] || '刷新失败');
-      setTimeout(() => loadSettings(), 800);
-    } catch (e) { flash(lastChip, 'high', e.message); }
-  };
-
   const save = async () => {
     const cats = catInputs
       .map(it => ({ name: it.nameEl.value.trim(), id: it.idEl.value.trim() }))
@@ -2002,7 +2034,6 @@ function renderKalodataPanel(d) {
       dlChip,
       el('span', { style: { flex: 1 } }),
       canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: test }, '⚡ 测试连接') : null,
-      canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: refreshNow }, '↻ 立即刷新') : null,
     ),
     el('div', { class: 'field-row' },
       el('div', { class: 'field' },
@@ -2013,7 +2044,7 @@ function renderKalodataPanel(d) {
       el('div', { class: 'field' },
         el('label', {}, '市场（region）', srcDot('kalodata_region')),
         regionSel,
-        el('p', { class: 'sethint' }, '榜单只统计该市场的 TikTok Shop 数据；换市场后需要重新识别类目。'),
+        el('p', { class: 'sethint' }, '这里是默认站点，定时任务按它刷新；榜单页所有成员都可以临时切换站点。'),
       ),
     ),
     el('div', { class: 'field-row' },
@@ -2033,7 +2064,7 @@ function renderKalodataPanel(d) {
       el('div', { class: 'field' },
         el('label', {}, '定时刷新间隔', srcDot('kalodata_refresh_minutes')),
         refreshSel,
-        el('p', { class: 'sethint' }, '后台按这个间隔自动拉取（最短 15 分钟）；接口限流 10 次 / 10 秒，串行请求不会触发。'),
+        el('p', { class: 'sethint' }, '后台按这个间隔自动拉取（最短 15 分钟），页面没有手动刷新按钮，避免反复刷消耗 API 额度。'),
       ),
     ),
     el('div', { class: 'field' },
