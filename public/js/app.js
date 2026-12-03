@@ -1230,18 +1230,28 @@ async function hydrateRankDetails(items) {
 function openRankPlayer(v) {
   const ready = !!S.rank?.download?.ready;
   const id = encodeURIComponent(v.video_id);
+  const overlay = el('div', { class: 'kt-player-loading' }, ready ? '正在加载视频…' : '正在加载 TikTok 播放器…');
+  const media = ready
+    ? el('video', {
+        class: 'kt-player-video', controls: true, playsinline: true, preload: 'metadata',
+        src: mediaUrl(`/api/rank/videos/${id}/play`),
+        oncanplay: () => overlay.remove(),
+        onerror: () => { overlay.textContent = '视频加载失败：请检查解析接口是否可用'; },
+      })
+    : el('iframe', {
+        class: 'kt-player-frame',
+        src: `https://www.tiktok.com/embed/v2/${id}`,
+        allow: 'autoplay; encrypted-media; picture-in-picture',
+        allowfullscreen: true,
+        onload: () => overlay.remove(),
+      });
+  if (!ready) {
+    setTimeout(() => {
+      if (overlay.isConnected) overlay.textContent = '播放器加载超时：这台设备可能访问不了 TikTok';
+    }, 8000);
+  }
   const body = el('div', { class: 'kt-player' },
-    ready
-      ? el('video', {
-          class: 'kt-player-video', controls: true, playsinline: true, preload: 'metadata',
-          src: mediaUrl(`/api/rank/videos/${id}/play`),
-        })
-      : el('iframe', {
-          class: 'kt-player-frame',
-          src: `https://www.tiktok.com/embed/v2/${id}`,
-          allow: 'autoplay; encrypted-media; picture-in-picture',
-          allowfullscreen: true,
-        }),
+    el('div', { class: 'kt-player-box' }, media, overlay),
     el('div', { class: 'kt-player-meta' },
       el('b', {}, v.video_title || '视频预览'),
       el('span', {}, v.belonged_creator_handle ? `@${v.belonged_creator_handle}` : ''),
