@@ -161,21 +161,21 @@ async function downloadVideo(video, { region } = {}) {
   const cfg = settings.getKalodata();
   let lastErr = null;
 
-  // 1) Kalodata 官方 CDN：境内可直连，配了 Key 就能用，无需梯子/解析接口
-  if (cfg.apiKey) {
-    try {
-      const src = await kalodata.videoUrl(video.video_id, region);
-      await fetchToFile(src.url, dest);
-      return { file: dest, via: 'kalodata' };
-    } catch (e) { lastErr = e; }
-  }
-
-  // 2) 自建解析接口（兜底）：返回的直链通常也是自建的，NAS 能直连
+  // 1) 自建解析接口优先：配置了就用它，不消耗 Kalodata 积分
   if (cfg.resolverUrl) {
     try {
       const src = await resolveViaApi(url);
       await fetchToFile(src.play, dest);
       return { file: dest, via: 'resolver' };
+    } catch (e) { lastErr = e; }
+  }
+
+  // 2) Kalodata 官方 CDN：境内可直连，配了 Key 就能用，无需梯子/解析接口
+  if (cfg.apiKey) {
+    try {
+      const src = await kalodata.videoUrl(video.video_id, region);
+      await fetchToFile(src.url, dest);
+      return { file: dest, via: 'kalodata' };
     } catch (e) { lastErr = e; }
   }
 
@@ -200,8 +200,7 @@ const videoCacheDir = path.join(config.dataDir, 'cache', 'rank-video');
 const coverCacheDir = path.join(config.dataDir, 'cache', 'rank-cover');
 
 /** 在线播放用的缓存片：同一视频 2 小时内只下载一次，支持 Range 拖动 */
-async function ensureCachedVideo(video, { region, ttlMs = 2 * 3600 * 1000 } = {}) {
-  const file = path.join(videoCacheDir, `${safeId(video.video_id)}.mp4`);
+async function ensureCachedVideo(video, { region, ttlMs = 2 * 3600 * 1000 } = {}) {  const file = path.join(videoCacheDir, `${safeId(video.video_id)}.mp4`);
   try {
     const st = fs.statSync(file);
     if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
@@ -238,10 +237,11 @@ function withCoverSlot(fn) {
 }
 
 /**
- * 封面：用视频首帧生成（下载缓存片 → ffmpeg 抽帧），24 小时复用。
- * 这样只要 Kalodata Key 能用，封面就不依赖 TikTok 或解析接口。
+ * 封面：用视频首帧生成（下载缓存片 → ffmpeg 抽帧），7 天复用。
+ * 视频首帧内容不会变，长缓存可以大幅减少重复下载/计费；
+ * 这样只要 Kalodata Key 或解析接口可用，封面就不依赖 TikTok 直连。
  */
-async function ensureCover(video, { region, ttlMs = 24 * 3600 * 1000 } = {}) {
+async function ensureCover(video, { region, ttlMs = 7 * 24 * 3600 * 1000 } = {}) {
   return withCoverSlot(async () => {
     const file = path.join(coverCacheDir, `${safeId(video.video_id)}.jpg`);
     try {

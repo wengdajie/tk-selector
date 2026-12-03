@@ -944,6 +944,8 @@ ok(kdTest.status === 200 && kdTest.data.ok === true, '测试连接成功');
 const kdNow = await call('/settings/kalodata', { uid });
 ok(kdNow.data.download?.ready === true && kdNow.data.download?.kalodata === true,
   '有 Kalodata Key 即下载通道就绪（默认走 Kalodata CDN）');
+ok(fs.readFileSync(path.join(root, 'server', 'lib', 'tiktokdl.js'), 'utf8').includes('ttlMs = 7 * 24 * 3600 * 1000'),
+  '封面缓存 7 天，减少重复下载与计费');
 const dlItem = kdSnap.categories[0].items[0];
 const dlItem2 = kdSnap.categories[0].items[1];
 const detailRes = await call('/rank/details', {
@@ -958,7 +960,7 @@ const dlRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/download?t
 const dlBuf = Buffer.from(await dlRes.arrayBuffer());
 ok(dlRes.status === 200 && shaOf(dlBuf) === shaOf(DL_BYTES),
   '一键下载返回完整原片字节', `HTTP ${dlRes.status} ${dlBuf.length}`);
-ok(dlRes.headers.get('x-download-via') === 'kalodata', '下载默认走 Kalodata 视频 CDN');
+ok(dlRes.headers.get('x-download-via') === 'resolver', '配置了解析接口时下载优先走解析接口（不消耗 Kalodata 积分）');
 
 const playRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/play?t=${encodeURIComponent(mediaToken)}`);
 const playBuf = Buffer.from(await playRes.arrayBuffer());
