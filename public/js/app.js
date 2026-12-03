@@ -78,6 +78,8 @@ const S = {
   scriptFilter: 'all',
   drawerScripts: [],
   ai: null,
+  rank: null,          // Kalodata TikTok 视频榜单缓存
+  rankCat: 0,          // 当前选中的类目 tab
 };
 
 const VIEW_META = {
@@ -651,12 +653,14 @@ async function reload() {
 async function loadDashboard() {
   $('#view').replaceChildren(skeleton(6));
   try {
-    const [d, pipe] = await Promise.all([
+    const [d, pipe, rank] = await Promise.all([
       api('/dashboard?days=14'),
       api('/pipeline').catch(() => null),
+      api('/rank/videos').catch(() => null),
     ]);
     S.dash = d;
     if (pipe) S.pipeline = pipe;
+    if (rank) S.rank = rank;
     if (S.view === 'dashboard') renderDashboard(d);
   } catch (e) {
     $('#view').replaceChildren(emptyState({ icon: '!', title: '仪表盘加载失败', message: e.message }));
@@ -953,6 +957,9 @@ function renderDashboard(d) {
       el('b', {}, String(val)), el('span', {}, label))),
   );
 
+  // TikTok 视频榜单（Kalodata）：放在 KPI 之后，进首页先看到市场在跑什么
+  root.append(dashSection('TikTok 视频榜单', `过去 ${S.rank?.days || 15} 天 · 保护壳 / 屏幕保护膜 / 皮肤`, rankPanel()));
+
   // 拍摄产出：紧跟 KPI，只统计拍摄成员入片数量
   root.append(dashSection('拍摄产出', '谁这个月拍得多，一眼看清', membersPanel()));
 
@@ -967,6 +974,155 @@ function renderDashboard(d) {
   root.append(dashSection('我的贡献', '登录至今的累计数据，只对你自己可见', el('section', { class: 'panel-card' }, mineBody)));
 
   view.append(root);
+}
+
+/* ========================= TikTok 视频榜单（Kalodata） ========================= */
+const CURRENCY_SIGN = { USD: '$', CNY: '¥', GBP: '£', EUR: '€', JPY: 'JP¥', BRL: 'R$', MXN: 'MX$' };
+
+function ktMoney(n, cur) {
+  const v = Number(n) || 0;
+  const sign = CURRENCY_SIGN[cur] || (cur ? cur + ' ' : '');
+  if (v >= 1e6) return sign + (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e4) return sign + (v / 1e4).toFixed(1) + '万';
+  return sign + v.toLocaleString('zh-CN', { maximumFractionDigits: 0 });
+}
+function ktCount(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e8) return (v / 1e8).toFixed(2) + '亿';
+  if (v >= 1e4) return (v / 1e4).toFixed(1) + '万';
+  return v.toLocaleString('zh-CN');
+}
+const ktVideoUrl = v => (v.belonged_creator_handle
+  ? `https://www.tiktok.com/@${v.belonged_creator_handle}/video/${v.video_id}`
+  : `https://www.tiktok.com/video/${v.video_id}`);
+
+function rankPanel() {
+  const r = S.rank;
+  if (!r) return emptyState({ icon: '◔', title: '榜单暂不可用', message: '接口没有返回数据，稍后再试' });
+
+  if (!r.configured) {
+    return el('section', { class: 'panel-card kt-card kt-setup' },
+      el('div', { class: 'kt-setup-ico' }, icon('flame', 22)),
+      el('div', {},
+        el('b', {}, '还没接上 Kalodata'),
+        el('p', {}, '在系统设置里填入 Kalodata API Key，并识别「保护壳 / 屏幕保护膜 / 皮肤」类目，首页就会显示过去 15 天的 TikTok 热销视频榜。'),
+      ),
+      S.user?.role === 'admin'
+        ? el('button', { class: 'btn btn-primary sm', onclick: () => switchView('settings') }, '去设置 →')
+        : el('span', { class: 'pill' }, '请联系管理员配置'));
+  }
+
+  const cats = r.categories || [];
+  if (!cats.length) {
+    return emptyState({ icon: '◔', title: '还没有配置类目', message: '去系统设置里添加类目，或点「自动识别」按名称补齐类目 ID' });
+  }
+
+  const tabs = el('div', { class: 'kt-tabs' });
+  const body = el('div', { class: 'kt-body' });
+  const meta = el('span', { class: 'kt-meta' });
+  const activeIdx = () => Math.min(Math.max(0, S.rankCat), cats.length - 1);
+
+  const paint = () => {
+    const idx = activeIdx();
+    S.rankCat = idx;
+    tabs.replaceChildren(...cats.map((c, i) => el('button', {
+      class: 'kt-tab' + (i === idx ? ' on' : ''),
+      onclick: () => { S.rankCat = i; paint(); },
+    },
+      el('span', {}, c.name),
+      el('em', {}, c.id ? (c.items.length ? String(c.items.length) : '0') : '未配置'),
+    )));
+
+    const c = cats[idx];
+    meta.textContent = c.fetchedAt ? `更新于 ${timeAgo(c.fetchedAt)}` : '尚未拉取';
+
+    if (!c.id) {
+      body.replaceChildren(el('div', { class: 'kt-empty' },
+        el('b', {}, `「${c.name}」还没有类目 ID`),
+        el('p', {}, '去系统设置点「自动识别类目」，或按 Kalodata 类目页里的 ID 手动填写。'),
+        el('button', { class: 'btn btn-ghost sm', onclick: () => switchView('settings') }, '去设置')));
+      return;
+    }
+    if (c.error) {
+      body.replaceChildren(el('div', { class: 'kt-empty err' },
+        el('b', {}, '这次刷新失败了，下面是上一次的数据'),
+        el('p', {}, c.error)));
+      if (c.items.length) body.append(renderRankRows(c.items, r.currency));
+      return;
+    }
+    if (!c.items.length) {
+      body.replaceChildren(el('div', { class: 'kt-empty' },
+        el('b', {}, r.refreshing ? '正在拉取数据…' : '还没有数据'),
+        el('p', {}, r.refreshing ? '首次拉取大约需要几秒，稍后刷新页面即可看到。' : '点右上角「↻ 刷新」立即拉一次，或等定时任务自动更新。')));
+      return;
+    }
+    body.replaceChildren(renderRankRows(c.items, r.currency));
+  };
+  paint();
+
+  const refreshBtn = S.user?.role === 'admin'
+    ? el('button', { class: 'btn btn-ghost sm kt-refresh', onclick: async e => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = '刷新中…';
+        try {
+          const res = await api('/rank/refresh', { method: 'POST' });
+          if (res.snapshot) S.rank = res.snapshot;
+          if (res.ok) toast('榜单已更新');
+          else toast(res.errors?.[0] || res.error || '刷新失败', 'err', 5000);
+          if (S.dash) renderDashboard(S.dash);
+        } catch (err) {
+          toast(err.message, 'err');
+          btn.disabled = false;
+          btn.textContent = '↻ 刷新';
+        }
+      } }, '↻ 刷新')
+    : null;
+
+  return el('section', { class: 'panel-card kt-card' },
+    el('div', { class: 'kt-bar' }, tabs, el('span', { style: { flex: 1 } }), meta, refreshBtn),
+    body,
+    el('div', { class: 'kt-foot' },
+      `数据来源 Kalodata · ${r.region} · ${r.from} ~ ${r.to} · 按成交金额排序 · 每个类目 Top 10`,
+      r.lastError ? el('span', { class: 'kt-warn', title: r.lastError }, ' · 部分类目刷新异常') : null,
+    ),
+  );
+}
+
+function renderRankRows(items, currency) {
+  const head = el('div', { class: 'kt-row kt-head' },
+    el('span', {}, '#'),
+    el('span', {}, '视频 / 达人'),
+    el('span', { class: 'kt-num' }, '成交金额'),
+    el('span', { class: 'kt-num' }, '播放'),
+    el('span', { class: 'kt-num' }, '点赞'),
+    el('span', { class: 'kt-num' }, '增长'),
+  );
+  const rows = items.slice(0, 10).map((v, i) => {
+    const g = Number(v.revenue_growth_rate);
+    const growth = Number.isFinite(g) ? `${g > 0 ? '+' : ''}${g.toFixed(1)}%` : '—';
+    return el('a', {
+      class: 'kt-row kt-item',
+      href: ktVideoUrl(v),
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      title: v.video_title || '',
+    },
+      el('span', { class: 'kt-no' + (i < 3 ? ' kt-top' : '') }, String(i + 1)),
+      el('span', { class: 'kt-main' },
+        el('span', { class: 'kt-title' }, v.video_title || '（无标题）'),
+        el('span', { class: 'kt-sub' },
+          v.belonged_creator_handle ? `@${v.belonged_creator_handle}` : '达人未知',
+          v.publish_date ? ` · ${String(v.publish_date).slice(0, 10)}` : '',
+          v.ad ? ' · 广告' : ''),
+      ),
+      el('span', { class: 'kt-num' }, ktMoney(v.revenue, currency)),
+      el('span', { class: 'kt-num' }, ktCount(v.views)),
+      el('span', { class: 'kt-num' }, ktCount(v.digg_count)),
+      el('span', { class: 'kt-num ' + (Number.isFinite(g) && g > 0 ? 'kt-up' : Number.isFinite(g) && g < 0 ? 'kt-down' : '') }, growth),
+    );
+  });
+  return el('div', { class: 'kt-table' }, head, ...rows);
 }
 
 async function loadVideos(append = false) {
@@ -1049,11 +1205,12 @@ async function loadMembers() {
 async function loadSettings() {
   $('#view').replaceChildren(skeleton(2));
   try {
-    const [ai, notify] = await Promise.all([
+    const [ai, notify, kd] = await Promise.all([
       api('/settings/ai'),
       api('/settings/notify').catch(() => null),
+      api('/settings/kalodata').catch(() => null),
     ]);
-    if (S.view === 'settings') renderSettings(ai, notify);
+    if (S.view === 'settings') renderSettings(ai, notify, kd);
   } catch (e) {
     $('#view').replaceChildren(emptyState({ icon: '!', title: '设置加载失败', message: e.message }));
   }
@@ -1099,7 +1256,7 @@ const aiPresetBy = url => AI_PRESETS.find(
   p => p.baseUrl && p.baseUrl === String(url || '').replace(/\/+$/, '')
 );
 
-function renderSettings(d, nd) {
+function renderSettings(d, nd, kd) {
   const view = $('#view');
   view.innerHTML = '';
   const canEdit = !!d.canEdit;
@@ -1286,6 +1443,7 @@ function renderSettings(d, nd) {
 
   view.append(panel('AI 脚本拆解', '各大厂商接口方案 · 模型 · 密钥，管理员统一管理', form));
   if (nd) view.append(renderNotifyPanel(nd));
+  if (kd) view.append(renderKalodataPanel(kd));
 }
 
 /* ---- 群通知面板（企业微信 / 飞书 / 钉钉 webhook） ---- */
@@ -1455,6 +1613,220 @@ function renderNotifyPanel(d) {
   );
 
   return panel('群通知', '企业微信 / 飞书 / 钉钉 · 素材入库与新评论推送', form);
+}
+
+/* ---- TikTok 视频榜单面板（Kalodata） ---- */
+const REGION_LABEL = {
+  US: '美国', GB: '英国', ID: '印尼', TH: '泰国', VN: '越南', MY: '马来西亚', PH: '菲律宾',
+  SG: '新加坡', JP: '日本', BR: '巴西', MX: '墨西哥', DE: '德国', ES: '西班牙', FR: '法国',
+  IT: '意大利', PL: '波兰', NL: '荷兰', BE: '比利时', CZ: '捷克', AT: '奥地利', GR: '希腊',
+  PT: '葡萄牙', HU: '匈牙利', IE: '爱尔兰',
+};
+
+function renderKalodataPanel(d) {
+  const canEdit = !!d.canEdit;
+  const src = d.sources || {};
+  const srcDot = key => el('i', {
+    class: 'src-dot' + (src[key] === 'db' ? ' on' : ''),
+    title: src[key] === 'db' ? '正在用管理员设置值' : '环境变量默认值',
+  });
+
+  const apiKey = el('input', {
+    type: 'password', autocomplete: 'new-password', disabled: !canEdit,
+    placeholder: d.apiKeyMasked ? `当前 ${d.apiKeyMasked}（留空 = 保持不变）` : 'Kalodata Open Center 里生成的一次性 Key',
+  });
+  const eye = el('button', {
+    class: 'pw-eye', type: 'button',
+    onclick: e => {
+      e.preventDefault();
+      apiKey.type = apiKey.type === 'password' ? 'text' : 'password';
+      eye.textContent = apiKey.type === 'password' ? '显示' : '隐藏';
+    },
+  }, '显示');
+
+  const regionSel = el('select', { disabled: !canEdit },
+    ...(d.regions || []).map(code => el('option', { value: code }, `${REGION_LABEL[code] || code}（${code}）`)));
+  regionSel.value = d.region || 'US';
+
+  const curSel = el('select', { disabled: !canEdit },
+    ...(d.currencies || ['USD']).map(c => el('option', { value: c }, c)));
+  curSel.value = d.currency || 'USD';
+
+  const langSel = el('select', { disabled: !canEdit },
+    el('option', { value: 'zh-CN' }, '中文（zh-CN）'),
+    el('option', { value: 'en-US' }, 'English（en-US）'));
+  langSel.value = d.language || 'zh-CN';
+
+  const daysIn = el('input', { type: 'number', min: '1', max: '30', step: '1', value: String(d.days || 15), disabled: !canEdit });
+
+  const refreshOpts = [...new Set([15, 30, 60, 120, 180, 360, 720, 1440, Number(d.refreshMinutes) || 60])].sort((a, b) => a - b);
+  const refreshSel = el('select', { disabled: !canEdit },
+    ...refreshOpts.map(m => el('option', { value: String(m) }, m < 60 ? `${m} 分钟` : `${m / 60} 小时`)));
+  refreshSel.value = String(d.refreshMinutes || 60);
+
+  const catList = el('datalist', { id: 'kaloCatList' });
+  const catRows = el('div', { class: 'kt-cats' });
+  const catInputs = [];
+  const addCat = (c = { name: '', id: '' }, meta = null) => {
+    const nameEl = el('input', { class: 'kt-cat-name', value: c.name || '', maxlength: '20', placeholder: '类目名', disabled: !canEdit });
+    const idEl = el('input', { class: 'kt-cat-id', value: c.id || '', list: 'kaloCatList', placeholder: '类目 ID（可自动识别）', disabled: !canEdit });
+    const info = el('span', { class: 'kt-cat-meta' },
+      meta?.error ? '异常' : meta?.fetchedAt ? `${meta.count || 0} 条` : '未拉取');
+    const row = el('div', { class: 'kt-cat-row' }, nameEl, idEl, info,
+      canEdit
+        ? el('button', {
+            class: 'kt-x', type: 'button', title: '移除该类目',
+            onclick: () => {
+              const i = catInputs.findIndex(x => x.row === row);
+              if (i >= 0) catInputs.splice(i, 1);
+              row.remove();
+            },
+          }, '×')
+        : null);
+    catInputs.push({ row, nameEl, idEl, info });
+    catRows.append(row);
+  };
+  (d.categoriesState || []).forEach(c => addCat(c, c));
+  if (!catInputs.length) addCat();
+
+  const chip = el('span', { class: 'pill' }, d.apiKeyMasked ? `Key ${d.apiKeyMasked}` : '未配 Key');
+  const lastChip = el('span', { class: 'pill' }, d.lastRunAt ? `上次刷新 ${timeAgo(d.lastRunAt)}` : '尚未刷新');
+
+  const flash = (node, cls, text) => {
+    node.className = 'pill ' + cls;
+    node.textContent = text;
+  };
+
+  const resolve = async () => {
+    flash(chip, '', '识别类目中…');
+    try {
+      const res = await api('/rank/categories/resolve', { method: 'POST' });
+      catList.replaceChildren(...(res.candidates || []).map(c => el('option', { value: c.id }, `${c.name}（${c.id}）`)));
+      const byName = new Map((res.matches || []).map(m => [m.name, m]));
+      for (const it of catInputs) {
+        const m = byName.get(it.nameEl.value.trim());
+        if (m?.id) it.idEl.value = m.id;
+      }
+      const miss = (res.matches || []).filter(m => !m.id).map(m => m.name);
+      if (miss.length) flash(chip, 'high', `已识别 ${res.matches.length - miss.length} 个；${miss.join('、')} 未匹配，请手填 ID`);
+      else flash(chip, 'done', `识别成功：${res.matches.map(m => m.matchedName || m.id).join('、')}`);
+    } catch (e) { flash(chip, 'high', e.message); }
+  };
+
+  const test = async () => {
+    flash(chip, '', '测试中…');
+    try {
+      const r = await api('/settings/kalodata/test', { method: 'POST' });
+      if (r.ok) flash(chip, 'done', `连通正常 · ${r.ms}ms${r.count ? ` · 返回 ${r.count} 条` : ''}`);
+      else flash(chip, 'high', r.error || '连接失败');
+    } catch (e) { flash(chip, 'high', e.message); }
+  };
+
+  const refreshNow = async () => {
+    flash(lastChip, '', '刷新中…');
+    try {
+      const r = await api('/rank/refresh', { method: 'POST' });
+      if (r.ok) flash(lastChip, 'done', `已刷新：${(r.items || []).map(i => `${i.name} ${i.count}`).join(' / ')}`);
+      else flash(lastChip, 'high', r.error || r.errors?.[0] || '刷新失败');
+      setTimeout(() => loadSettings(), 800);
+    } catch (e) { flash(lastChip, 'high', e.message); }
+  };
+
+  const save = async () => {
+    const cats = catInputs
+      .map(it => ({ name: it.nameEl.value.trim(), id: it.idEl.value.trim() }))
+      .filter(c => c.name);
+    const body = {
+      kalodata_region: regionSel.value,
+      kalodata_currency: curSel.value,
+      kalodata_language: langSel.value,
+      kalodata_days: String(Math.min(30, Math.max(1, Number(daysIn.value) || 15))),
+      kalodata_refresh_minutes: refreshSel.value,
+      kalodata_categories: cats,
+    };
+    if (apiKey.value.trim()) body.kalodata_api_key = apiKey.value.trim();
+    try {
+      await api('/settings/kalodata', { method: 'PUT', body });
+      toast('已保存，后台会按新配置刷新榜单');
+      apiKey.value = '';
+      loadSettings();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  const clearKey = async () => {
+    if (!await confirmDialog({
+      title: '清除 Kalodata API Key',
+      message: '清除后榜单会停止刷新（不会回退到环境变量），直到重新填写 Key。',
+      confirmText: '清除', danger: true,
+    })) return;
+    try {
+      await api('/settings/kalodata', { method: 'PUT', body: { kalodata_api_key: null } });
+      toast('已清除 API Key');
+      loadSettings();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  const form = el('div', { class: 'setform' },
+    el('div', { class: 'setstat' },
+      el('span', { class: 'mini-lbl' }, '榜单状态'),
+      chip,
+      lastChip,
+      el('span', { style: { flex: 1 } }),
+      canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: test }, '⚡ 测试连接') : null,
+      canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: refreshNow }, '↻ 立即刷新') : null,
+    ),
+    el('div', { class: 'field-row' },
+      el('div', { class: 'field' },
+        el('label', {}, 'API Key', srcDot('kalodata_api_key')),
+        el('div', { class: 'pw-wrap' }, apiKey, eye),
+        el('p', { class: 'sethint' }, 'Kalodata Open Center → Account 生成；只存本机数据库、不回传浏览器。留空保存 = 保持不变。'),
+      ),
+      el('div', { class: 'field' },
+        el('label', {}, '市场（region）', srcDot('kalodata_region')),
+        regionSel,
+        el('p', { class: 'sethint' }, '榜单只统计该市场的 TikTok Shop 数据；换市场后需要重新识别类目。'),
+      ),
+    ),
+    el('div', { class: 'field-row' },
+      el('div', { class: 'field' },
+        el('label', {}, '币种', srcDot('kalodata_currency')),
+        curSel),
+      el('div', { class: 'field' },
+        el('label', {}, '返回语言', srcDot('kalodata_language')),
+        langSel),
+    ),
+    el('div', { class: 'field-row' },
+      el('div', { class: 'field' },
+        el('label', {}, '统计天数（过去 N 天）', srcDot('kalodata_days')),
+        daysIn,
+        el('p', { class: 'sethint' }, 'Kalodata 单次最多 30 天；你要求的「过去 15 天」填 15 即可。'),
+      ),
+      el('div', { class: 'field' },
+        el('label', {}, '定时刷新间隔', srcDot('kalodata_refresh_minutes')),
+        refreshSel,
+        el('p', { class: 'sethint' }, '后台按这个间隔自动拉取（最短 15 分钟）；接口限流 10 次 / 10 秒，串行请求不会触发。'),
+      ),
+    ),
+    el('div', { class: 'field' },
+      el('label', {}, '榜单类目', srcDot('kalodata_categories')),
+      catRows,
+      catList,
+      el('div', { class: 'kt-cat-acts' },
+        canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: resolve }, '🪄 自动识别类目' ) : null,
+        canEdit && catInputs.length < 8 ? el('button', { class: 'btn btn-ghost sm', onclick: () => addCat() }, '+ 添加类目') : null,
+      ),
+      el('p', { class: 'sethint' }, '点「自动识别」会从 Kalodata 的「手机与数码」类目树里按名称匹配 ID；匹配不准就直接改 ID，输入框会列出候选类目。'),
+    ),
+    el('div', { class: 'sacts' },
+      canEdit ? el('button', { class: 'btn btn-primary', onclick: save }, '保存设置') : null,
+      canEdit && d.apiKeyMasked ? el('button', { class: 'btn btn-ghost', onclick: clearKey }, '清除 Key') : null,
+    ),
+    !canEdit ? el('p', { class: 'sethint' }, '当前账号不是管理员，这里只读。') : null,
+    el('p', { class: 'sethint' },
+      '规则：环境变量 KALODATA_* 是出厂默认，这里保存过的项优先生效。首页只读缓存，不会因为打开页面就消耗 API 额度。'),
+  );
+
+  return panel('TikTok 视频榜单', 'Kalodata OpenAPI · 过去 15 天热销视频 · 定时刷新', form);
 }
 
 /* ========================= 脚本库（AI 拆解） ========================= */

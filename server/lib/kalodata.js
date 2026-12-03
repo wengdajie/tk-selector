@@ -1,0 +1,315 @@
+'use strict';
+/**
+ * Kalodata OpenAPI 客户端 + 榜单缓存 + 定时刷新
+ *
+ * 接口：POST https://www.kalodata.com/openapi/v1/tiktok/video/rank
+ * 认证：请求头 secret-key: <API Key>
+ * 限制：date_range 跨度 ≤ 30 天；速率 10 请求 / 10 秒
+ *
+ * 设计：
+ *  - 一个类目一行缓存（rank_cache），首页只读缓存，不直连 Kalodata
+ *  - 定时任务按「刷新间隔」串行拉取，失败保留上一次成功数据，只记录错误
+ *  - 所有配置每次现读 settings，管理员改完立即生效
+ */
+const db = require('../db');
+const config = require('../config');
+const settings = require('./settings');
+
+const REGIONS = [
+  'US', 'GB', 'ID', 'TH', 'VN', 'MY', 'PH', 'SG', 'JP',
+  'BR', 'MX', 'DE', 'ES', 'FR', 'IT', 'PL', 'NL', 'BE', 'CZ', 'AT', 'GR', 'PT', 'HU', 'IE',
+];
+const CURRENCIES = ['USD', 'CNY', 'GBP', 'IDR', 'THB', 'VND', 'MYR', 'JPY', 'PHP', 'SGD', 'MXN', 'EUR', 'BRL', 'PLN', 'CZK', 'HUF'];
+/** 手机与数码：用来枚举手机配件下的子类目 */
+const PHONE_PARENT_ID = '601739';
+
+const state = { running: false, lastRunAt: null, lastError: null, lastOkAt: null, lastResult: null };
+
+const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+/** 过去 N 天（含今天）：15 天 = 今天往前推 14 天 ~ 今天 */
+function dateRange(days) {
+  const n = Math.min(30, Math.max(1, Math.floor(Number(days) || 15)));
+  const end = new Date();
+  const start = new Date(end.getTime() - (n - 1) * 86400000);
+  return { from: ymd(start), to: ymd(end), text: `${ymd(start)}~${ymd(end)}` };
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** 统一 POST：把网络错误 / HTTP 错误 / success:false 都翻译成人能看懂的话 */
+async function post(pathname, body, { timeoutMs = 20000, cfg } = {}) {
+  const c = cfg || settings.getKalodata();
+  if (!c.apiKey) {
+    const e = new Error('未配置 Kalodata API Key（系统设置 → TikTok 榜单）');
+    e.status = 400;
+    throw e;
+  }
+  const url = config.kalodata.baseUrl + pathname;
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'secret-key': c.apiKey,
+        'content-type': 'application/json;charset=UTF-8',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    const msg = e?.name === 'TimeoutError'
+      ? `Kalodata 请求超时（${Math.round(timeoutMs / 1000)} 秒）`
+      : `连不上 Kalodata：${e?.message || e}`;
+    throw Object.assign(new Error(msg), { status: 502 });
+  }
+
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* 下面统一报错 */ }
+  if (!json) {
+    throw Object.assign(new Error(`Kalodata 返回了非 JSON（HTTP ${res.status}）`), { status: 502 });
+  }
+  if (!res.ok) {
+    // 401/403 多半是 Key 无效或没买对应接口
+    const hint = res.status === 401 || res.status === 403 ? 'API Key 无效或没有该接口权限' : '';
+    throw Object.assign(
+      new Error(`Kalodata HTTP ${res.status}${hint ? '：' + hint : ''}${json.message ? '（' + json.message + '）' : ''}`),
+      { status: 502, code: json.code },
+    );
+  }
+  if (json.success !== true) {
+    throw Object.assign(
+      new Error(json.message || `Kalodata 返回失败（code=${json.code ?? 'unknown'}）`),
+      { status: 502, code: json.code },
+    );
+  }
+  return json;
+}
+
+/** 视频榜单：单个类目，按成交金额降序 */
+async function rankVideos({ categoryId, limit = 20, days, cfg } = {}) {
+  const c = cfg || settings.getKalodata();
+  const range = dateRange(days ?? c.days);
+  const body = {
+    region: c.region,
+    language: c.language,
+    currency: c.currency,
+    date_range: range.text,
+    sort_field: { field: 'revenue', type: 'DESC' },
+    page_size: Math.min(100, Math.max(1, Number(limit) || 20)),
+    page_number: 1,
+  };
+  if (categoryId) body.category_ids = [String(categoryId)];
+  const json = await post('/openapi/v1/tiktok/video/rank', body, { cfg: c });
+  return Array.isArray(json.data) ? json.data : [];
+}
+
+/* ---------------- 缓存 ---------------- */
+const getCacheStmt = db.prepare('SELECT * FROM rank_cache WHERE cache_key = ?');
+const putCacheStmt = db.prepare(`
+  INSERT INTO rank_cache (cache_key, payload, fetched_at, error) VALUES (?,?,?,NULL)
+  ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload, fetched_at=excluded.fetched_at, error=NULL
+`);
+const markErrorStmt = db.prepare('UPDATE rank_cache SET error = ? WHERE cache_key = ?');
+const insertEmptyStmt = db.prepare(`
+  INSERT INTO rank_cache (cache_key, payload, fetched_at, error) VALUES (?, '{"items":[]}', ?, ?)
+  ON CONFLICT(cache_key) DO NOTHING
+`);
+
+const cacheKey = (c, cat) => `video:${c.region}:${cat.id}:${c.days}:${c.currency}`;
+
+function latestFetchedAt() {
+  const row = db.prepare('SELECT MAX(fetched_at) t FROM rank_cache').get();
+  return row?.t || 0;
+}
+
+/** 拉取所有已配置类目（串行，避开 10 请求/10 秒限流） */
+async function refreshAll({ reason = 'manual' } = {}) {
+  const cfg = settings.getKalodata();
+  if (!cfg.apiKey) return { ok: false, skipped: true, error: '未配置 Kalodata API Key' };
+  const cats = cfg.categories.filter(c => c.id);
+  if (!cats.length) return { ok: false, skipped: true, error: '还没有配置类目 ID（可在设置里点「自动识别」）' };
+  if (state.running) return { ok: false, skipped: true, error: '正在刷新中，请稍后', running: true };
+
+  state.running = true;
+  const started = Date.now();
+  const result = { ok: true, reason, at: started, items: [], errors: [] };
+  try {
+    for (const cat of cats) {
+      const key = cacheKey(cfg, cat);
+      try {
+        const items = await rankVideos({ categoryId: cat.id, limit: 20, days: cfg.days, cfg });
+        putCacheStmt.run(key, JSON.stringify({ items, at: Date.now() }), Date.now());
+        result.items.push({ name: cat.name, id: cat.id, count: items.length });
+      } catch (e) {
+        // 保留上一次成功数据，只把错误挂在这一行上
+        insertEmptyStmt.run(key, Date.now(), e.message);
+        markErrorStmt.run(e.message, key);
+        result.errors.push(`${cat.name}: ${e.message}`);
+        result.ok = false;
+      }
+      await sleep(300);
+    }
+    state.lastError = result.errors.length ? result.errors.join('；') : null;
+    if (result.ok) state.lastOkAt = Date.now();
+    state.lastRunAt = Date.now();
+    state.lastResult = result;
+    console.log(`[kalodata] 刷新完成（${reason}）：${result.items.map(i => `${i.name} ${i.count} 条`).join(' / ') || '无数据'}${state.lastError ? '；错误：' + state.lastError : ''}`);
+    return result;
+  } finally {
+    state.running = false;
+    if (!state.lastRunAt) state.lastRunAt = Date.now();
+  }
+}
+
+/** 首页读取：只读缓存，永不阻塞在外部 API 上 */
+function getSnapshot() {
+  const cfg = settings.getKalodata();
+  const range = dateRange(cfg.days);
+  const categories = cfg.categories.map(cat => {
+    const row = cat.id ? getCacheStmt.get(cacheKey(cfg, cat)) : null;
+    let items = [];
+    try { items = row ? (JSON.parse(row.payload).items || []) : []; } catch { items = []; }
+    return {
+      name: cat.name,
+      id: cat.id,
+      items,
+      fetchedAt: row?.fetched_at || null,
+      error: row?.error || null,
+    };
+  });
+  return {
+    configured: !!cfg.apiKey,
+    ready: categories.some(c => c.items.length > 0),
+    region: cfg.region,
+    language: cfg.language,
+    currency: cfg.currency,
+    days: cfg.days,
+    from: range.from,
+    to: range.to,
+    refreshMinutes: cfg.refreshMinutes,
+    categories,
+    lastRunAt: state.lastRunAt || latestFetchedAt() || null,
+    lastError: state.lastError,
+    refreshing: state.running,
+  };
+}
+
+/** 连通性测试：不依赖类目 ID，先确认 Key 能用 */
+async function testConnection() {
+  const cfg = settings.getKalodata();
+  if (!cfg.apiKey) return { ok: false, error: '未配置 API Key' };
+  const t = Date.now();
+  try {
+    const items = await rankVideos({ categoryId: cfg.categories.find(c => c.id)?.id, limit: 1, days: cfg.days, cfg });
+    return { ok: true, ms: Date.now() - t, count: items.length, sample: items[0]?.video_title || '' };
+  } catch (e) {
+    return { ok: false, ms: Date.now() - t, error: e.message };
+  }
+}
+
+/** 名称别名：Kalodata 类目名可能是中文也可能是英文 */
+const ALIASES = [
+  { key: '保护壳', words: ['保护壳', '保护套', '手机壳', 'case', 'cover', 'phone case', 'cases & covers'] },
+  { key: '屏幕保护膜', words: ['屏幕保护膜', '保护膜', '钢化膜', '贴膜', 'screen protector', 'protector'] },
+  { key: '皮肤', words: ['皮肤', '贴纸', '背膜', '贴皮', 'skin', 'sticker', 'skins'] },
+];
+
+const norm = s => String(s || '').toLowerCase().replace(/[\s\-_&/·，,。.]/g, '');
+
+/**
+ * 自动识别类目 ID：枚举「手机与数码」下的二/三级类目，按名称别名打分取最优。
+ * 返回候选列表，前端用 datalist 让管理员还能手动改。
+ */
+async function resolveCategories() {
+  const cfg = settings.getKalodata();
+  if (!cfg.apiKey) {
+    const e = new Error('先填 API Key 再自动识别类目');
+    e.status = 400;
+    throw e;
+  }
+  const buckets = [];
+  for (const level of [3, 2]) {
+    try {
+      const json = await post('/openapi/v1/tiktok/category/rank', {
+        region: cfg.region,
+        language: cfg.language,
+        currency: cfg.currency,
+        date_range: 'last30Day',
+        sort_field: { field: 'revenue', type: 'DESC' },
+        page_size: 100,
+        page_number: 1,
+        category_ids: [PHONE_PARENT_ID],
+        category_level: level,
+      }, { cfg });
+      for (const it of json.data || []) {
+        if (it?.category_id && it?.category_name) {
+          buckets.push({ id: String(it.category_id), name: String(it.category_name), level });
+        }
+      }
+    } catch (e) {
+      // 单层失败不致命，至少另一层还能用
+      console.warn('[kalodata] 拉取类目失败（level=' + level + '）:', e.message);
+    }
+    await sleep(300);
+  }
+
+  const seen = new Set();
+  const candidates = buckets.filter(c => (seen.has(c.id) ? false : seen.add(c.id)));
+  if (!candidates.length) {
+    throw Object.assign(new Error('没拿到类目列表，请检查 API Key / 市场 / 接口权限'), { status: 502 });
+  }
+
+  const matches = cfg.categories.map(cat => {
+    const alias = ALIASES.find(a => a.key === cat.name || cat.name.includes(a.key) || a.key.includes(cat.name));
+    const words = [...new Set([cat.name, ...(alias?.words || [])].map(norm).filter(Boolean))];
+    let best = null;
+    for (const c of candidates) {
+      const n = norm(c.name);
+      if (!n) continue;
+      for (const w of words) {
+        let score = 0;
+        if (n === w) score = 100;
+        else if (n.includes(w)) score = 60 + Math.min(20, w.length);
+        else if (w.includes(n)) score = 30 + Math.min(10, n.length);
+        if (score && (!best || score > best.score)) best = { ...c, score, matchedWord: w };
+      }
+    }
+    return {
+      name: cat.name,
+      id: best?.id || cat.id || '',
+      matchedName: best?.name || '',
+      confidence: best ? (best.score >= 100 ? 'high' : best.score >= 60 ? 'mid' : 'low') : 'none',
+    };
+  });
+
+  return {
+    parentId: PHONE_PARENT_ID,
+    matches,
+    candidates: candidates.map(c => ({ id: c.id, name: c.name, level: c.level })),
+  };
+}
+
+/** 定时刷新：每 60 秒检查一次是否到点；重启后按缓存时间续上 */
+function startScheduler() {
+  const tick = async () => {
+    try {
+      const cfg = settings.getKalodata();
+      if (!cfg.apiKey || !cfg.categories.some(c => c.id)) return;
+      const last = state.lastRunAt || latestFetchedAt() || 0;
+      if (last && Date.now() - last < cfg.refreshMinutes * 60000) return;
+      await refreshAll({ reason: 'cron' });
+    } catch (e) {
+      console.warn('[kalodata] 定时刷新失败:', e.message);
+    }
+  };
+  setTimeout(tick, 8000);
+  setInterval(tick, 60 * 1000);
+}
+
+module.exports = {
+  REGIONS, CURRENCIES, PHONE_PARENT_ID,
+  dateRange, rankVideos, refreshAll, getSnapshot, testConnection, resolveCategories,
+  startScheduler, state,
+};

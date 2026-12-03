@@ -148,6 +148,57 @@ await listenSafe(mock);
 const aiPort = mock.address().port;
 console.log(`假中转站 127.0.0.1:${aiPort}\n`);
 
+/* ---------------- 1.5 假的 Kalodata OpenAPI ---------------- */
+const KALO_KEY = 'kalo-test-key';
+const kaloCalls = [];
+const kaloMock = http.createServer((req, res) => {
+  if (req.url === '/__probe') { res.writeHead(200); return res.end('ok'); }
+  let buf = '';
+  req.on('data', c => { buf += c; });
+  req.on('end', () => {
+    let body = {};
+    try { body = JSON.parse(buf || '{}'); } catch { /* ignore */ }
+    const key = req.headers['secret-key'] || '';
+    const reply = (status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    if (key !== KALO_KEY) return reply(401, { success: false, message: 'invalid key', code: 'AUTH' });
+
+    if (req.url.endsWith('/video/rank')) {
+      kaloCalls.push({ type: 'video', body, at: Date.now() });
+      const cat = body.category_ids?.[0] || '';
+      return reply(200, {
+        success: true,
+        data: [
+          { video_id: `v-${cat}-1`, video_title: `热销视频 ${cat}`, belonged_creator_handle: 'creatorA',
+            revenue: 1234.5, views: 250000, digg_count: 15000, revenue_growth_rate: 15.5, ad: 0,
+            publish_date: '2026/11/20 10:00:00' },
+          { video_id: `v-${cat}-2`, video_title: `第二条 ${cat}`, belonged_creator_handle: 'creatorB',
+            revenue: 900, views: 120000, digg_count: 8000, revenue_growth_rate: -3.2, ad: 1,
+            publish_date: '2026/11/21 11:00:00' },
+        ],
+      });
+    }
+    if (req.url.endsWith('/category/rank')) {
+      kaloCalls.push({ type: 'category', body, at: Date.now() });
+      return reply(200, {
+        success: true,
+        data: [
+          { category_id: '600001', category_name: '手机壳' },
+          { category_id: '600002', category_name: '屏幕保护膜' },
+          { category_id: '600003', category_name: '皮肤' },
+          { category_id: '600004', category_name: '充电器' },
+        ],
+      });
+    }
+    reply(404, { success: false, message: 'not found' });
+  });
+});
+await listenSafe(kaloMock);
+const kaloPort = kaloMock.address().port;
+console.log(`假 Kalodata 127.0.0.1:${kaloPort}\n`);
+
 /* ---------------- 2. 素材 + 服务 ---------------- */
 const sample = path.join(tmp, 'sample.mp4');
 execFileSync('ffmpeg', [
@@ -170,7 +221,11 @@ const env = {
   AI_MODEL: 'mock-vision',
   AI_FRAMES: '4',
   AI_TIMEOUT_MS: '300000',
-  PROXY_TIMEOUT_MS: '6000',   // v1.9.0 默认放宽到 5 分钟（慢模型拆解不再 120s 超时）
+  PROXY_TIMEOUT_MS: '6000',
+  KALODATA_BASE_URL: `http://127.0.0.1:${kaloPort}`,
+  KALODATA_API_KEY: '',
+  KALODATA_DAYS: '15',
+  KALODATA_REFRESH_MINUTES: '60',   // v1.9.0 默认放宽到 5 分钟（慢模型拆解不再 120s 超时）
 };
 fs.mkdirSync(path.join(tmp, 'data'), { recursive: true });
 fs.mkdirSync(path.join(tmp, 'watch'), { recursive: true });
@@ -187,7 +242,7 @@ const spawnServer = () => {
   return s;
 };
 const stop = () => { try { srv?.kill(); } catch { /* ignore */ } mock.close(); extraClosers.forEach(fn => { try { fn(); } catch { /* ignore */ } }); };
-const extraClosers = [];   // 通知 webhook 收集器等，结束时一并关掉
+const extraClosers = [() => kaloMock.close()];   // 通知 webhook 收集器、假 Kalodata 等，结束时一并关掉
 
 const waitReady = async (cycles = 80) => {
   for (let i = 0; i < cycles; i++) {
@@ -751,6 +806,87 @@ if (zipEntries.length === 2) {
   }).sort();
   ok(JSON.stringify(extracted) === JSON.stringify([hashA, hashB].sort()), '原片完整性：ZIP 解出的字节 == 上传字节');
 }
+
+/* ---- v1.14.0 TikTok 视频榜单（Kalodata） ---- */
+console.log('\n== v1.14.0 TikTok 视频榜单（Kalodata） ==');
+const kdInit = await call('/settings/kalodata', { uid });
+ok(kdInit.status === 200 && kdInit.data.canEdit === true, '管理员可读榜单设置');
+const kdDeny = await call('/settings/kalodata', { method: 'PUT', uid: opUid, body: { kalodata_days: '15' } });
+ok(kdDeny.status === 403, '非管理员改榜单设置被拒', String(kdDeny.status));
+const kdNoKey = await call('/rank/videos', { uid });
+ok(kdNoKey.status === 200 && kdNoKey.data.configured === false, '未配 Key 时首页返回未配置状态');
+const kdEmpty = await call('/rank/refresh', { method: 'POST', uid });
+ok(kdEmpty.status === 200 && kdEmpty.data.ok === false && kdEmpty.data.skipped, '未配 Key 时刷新给出明确提示');
+
+const kdSave = await call('/settings/kalodata', {
+  method: 'PUT', uid, body: {
+    kalodata_api_key: KALO_KEY,
+    kalodata_region: 'US',
+    kalodata_currency: 'USD',
+    kalodata_language: 'zh-CN',
+    kalodata_days: '15',
+    kalodata_refresh_minutes: '60',
+    kalodata_categories: [
+      { name: '保护壳', id: '600001' },
+      { name: '屏幕保护膜', id: '600002' },
+      { name: '皮肤', id: '600003' },
+    ],
+  },
+});
+ok(kdSave.status === 200 && kdSave.data.saved.includes('kalodata_categories'), '保存榜单配置');
+ok(!!kdSave.data.apiKeyMasked && !JSON.stringify(kdSave.data).includes(KALO_KEY), 'API Key 只回打码形态，不回传明文');
+
+// 保存后后台会预热一次；轮询等它完成
+let kdSnap = null;
+for (let i = 0; i < 40; i++) {
+  const r = await call('/rank/videos', { uid });
+  kdSnap = r.data;
+  if (kdSnap.ready && !kdSnap.refreshing) break;
+  await sleep(300);
+}
+ok(kdSnap?.ready === true, '榜单缓存拉取成功');
+ok(kdSnap?.days === 15, '统计窗口为过去 15 天', String(kdSnap?.days));
+const kdSpan = (new Date(kdSnap.to) - new Date(kdSnap.from)) / 86400000;
+ok(kdSpan === 14, '日期范围覆盖 15 个自然日（首尾差 14 天）', `${kdSnap.from}~${kdSnap.to}`);
+ok(kdSnap.categories.length === 3 && kdSnap.categories.every(c => c.items.length === 2), '三个类目各返回 2 条视频');
+ok(String(kdSnap.categories[0].items[0].video_title).includes('600001'), '类目分别请求，不会混成一个总榜');
+
+const vCalls = kaloCalls.filter(c => c.type === 'video');
+ok(vCalls.length >= 3, '每个类目各发一次请求', String(vCalls.length));
+const kdLast = vCalls.slice(-3);
+ok(kdLast.every(c => c.body.date_range === `${kdSnap.from}~${kdSnap.to}`), '请求日期范围与展示一致（yyyy-MM-dd~yyyy-MM-dd）');
+ok(JSON.stringify(kdLast.map(c => c.body.category_ids?.[0])) === JSON.stringify(['600001', '600002', '600003']), '请求带对三个类目 ID', JSON.stringify(kdLast.map(c => c.body.category_ids)));
+ok(kdLast.every(c => c.body.sort_field?.field === 'revenue' && c.body.sort_field?.type === 'DESC'), '默认按成交金额降序');
+ok(kdLast.every(c => c.body.region === 'US' && c.body.currency === 'USD' && c.body.page_size === 20), 'region / 币种 / 每页条数传参正确');
+
+const kdResolve = await call('/rank/categories/resolve', { method: 'POST', uid });
+ok(kdResolve.status === 200, '类目自动识别可用', String(kdResolve.status));
+ok(kdResolve.data.matches?.find(m => m.name === '保护壳')?.id === '600001', '识别出保护壳类目 ID');
+ok(kdResolve.data.matches?.find(m => m.name === '屏幕保护膜')?.id === '600002', '识别出屏幕保护膜类目 ID');
+ok(kdResolve.data.matches?.find(m => m.name === '皮肤')?.id === '600003', '识别出皮肤类目 ID');
+
+const kdTest = await call('/settings/kalodata/test', { method: 'POST', uid });
+ok(kdTest.status === 200 && kdTest.data.ok === true, '测试连接成功');
+
+// 错误 Key：刷新失败，但必须保留上一次成功数据
+await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: 'bad-key' } });
+let kdBad = null;
+for (let i = 0; i < 30; i++) {
+  const r = await call('/rank/videos', { uid });
+  kdBad = r.data;
+  if (!kdBad.refreshing && kdBad.categories[0]?.error) break;
+  await sleep(300);
+}
+ok(!!kdBad?.categories[0]?.error, 'Key 无效时记录错误', kdBad?.categories[0]?.error || '');
+ok(kdBad?.categories[0]?.items.length === 2, '刷新失败仍保留上一次成功数据');
+await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: KALO_KEY } });
+
+const appjsKd = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');
+ok(appjsKd.includes('/rank/videos') && appjsKd.includes('rankPanel') && appjsKd.includes('renderKalodataPanel'),
+  '首页榜单与设置页 Kalodata 面板已接入');
+const cssKd = fs.readFileSync(path.join(root, 'public', 'css', 'app.css'), 'utf8');
+ok(appjsKd.includes("' kt-top'") && cssKd.includes('.kt-no.kt-top'),
+  '前三名徽标用专属类名，避免撞上全局 .top 顶部栏（否则标题会被玻璃层盖住）');
 
 const libSample = mkSample('qc-lib.mp4', '320x240', 1.2);
 const thumbSample = mkSample('qc-thumb.mp4', '360x640', 1.5);

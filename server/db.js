@@ -129,6 +129,14 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_by TEXT,
   updated_at INTEGER NOT NULL
 );
+
+-- v1.14.0：Kalodata TikTok 视频榜单缓存（一个类目一行，避免每次打开首页都打 API）
+CREATE TABLE IF NOT EXISTS rank_cache (
+  cache_key  TEXT PRIMARY KEY,
+  payload    TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL,
+  error      TEXT
+);
 `);
 
 // ---------- 轻量迁移 ----------

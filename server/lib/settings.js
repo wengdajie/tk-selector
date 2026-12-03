@@ -49,6 +49,60 @@ function aiOverlay() {
   };
 }
 
+/** 数值夹取：非法值回默认，避免一条脏设置把定时任务跑飞 */
+const clampNum = (v, min, max, dflt) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : dflt;
+};
+
+/** 类目配置兼容两种写法：DB 里存 JSON 数组；环境变量支持「名称:ID,名称:ID」 */
+function parseCategories(v) {
+  if (Array.isArray(v)) return v;
+  if (v == null || v === '') return [];
+  try {
+    const arr = JSON.parse(v);
+    if (Array.isArray(arr)) return arr;
+  } catch { /* 不是 JSON，按冒号分隔解析 */ }
+  return String(v).split(',').map(s => {
+    const i = s.lastIndexOf(':');
+    return i < 0
+      ? { name: s.trim(), id: '' }
+      : { name: s.slice(0, i).trim(), id: s.slice(i + 1).trim() };
+  }).filter(x => x.name);
+}
+
+/** Kalodata 榜单配置（每次现读，改完立即生效） */
+function getKalodata() {
+  const rawCats = raw('kalodata_categories');
+  const cats = (rawCats == null ? config.kalodata.categories : parseCategories(rawCats));
+  return {
+    // Key 语义同 AI：null = 未设置（回退 env），'' = 管理员明确清除
+    apiKey: raw('kalodata_api_key') ?? config.kalodata.apiKey,
+    region: String(raw('kalodata_region') ?? config.kalodata.region).toUpperCase().slice(0, 2),
+    language: raw('kalodata_language') || config.kalodata.language,
+    currency: String(raw('kalodata_currency') || config.kalodata.currency).toUpperCase().slice(0, 3),
+    days: clampNum(raw('kalodata_days') ?? config.kalodata.days, 1, 30, 15),
+    refreshMinutes: clampNum(raw('kalodata_refresh_minutes') ?? config.kalodata.refreshMinutes, 15, 1440, 60),
+    categories: (Array.isArray(cats) ? cats : []).slice(0, 8).map(c => ({
+      name: String(c?.name || '').slice(0, 20),
+      id: String(c?.id || '').replace(/\D/g, '').slice(0, 24),
+    })).filter(c => c.name),
+  };
+}
+
+/** 榜单设置项列表（值未写 DB 的项返回 null） */
+function kalodataOverlay() {
+  return {
+    kalodata_api_key: raw('kalodata_api_key'),
+    kalodata_region: raw('kalodata_region'),
+    kalodata_language: raw('kalodata_language'),
+    kalodata_currency: raw('kalodata_currency'),
+    kalodata_days: raw('kalodata_days'),
+    kalodata_refresh_minutes: raw('kalodata_refresh_minutes'),
+    kalodata_categories: raw('kalodata_categories'),
+  };
+}
+
 const NOTIFY_TYPES = ['wecom', 'feishu', 'dingtalk'];
 function getNotify() {
   const t = raw('notify_type');
@@ -80,4 +134,8 @@ function notifyOverlay() {
   };
 }
 
-module.exports = { get: raw, set, getAi, aiOverlay, getNotify, notifyOverlay };
+module.exports = {
+  get: raw, set, parseCategories,
+  getAi, aiOverlay, getNotify, notifyOverlay,
+  getKalodata, kalodataOverlay,
+};

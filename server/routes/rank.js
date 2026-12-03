@@ -1,0 +1,167 @@
+'use strict';
+/**
+ * TikTok 视频榜单（Kalodata）：
+ *   GET  /api/rank/videos              首页读取缓存
+ *   POST /api/rank/refresh             管理员立即刷新
+ *   GET  /api/settings/kalodata        读取配置（Key 打码）
+ *   PUT  /api/settings/kalodata        保存配置
+ *   POST /api/settings/kalodata/test   测试连接
+ *   POST /api/rank/categories/resolve  自动识别类目 ID
+ */
+const express = require('express');
+const settings = require('../lib/settings');
+const kalodata = require('../lib/kalodata');
+const { requireUser, requireAdmin } = require('../middleware');
+
+const r = express.Router();
+
+const mask = key => {
+  const k = String(key || '');
+  if (!k) return '';
+  if (k.length <= 8) return '••••';
+  return `${k.slice(0, 3)}••••${k.slice(-4)}`;
+};
+
+const keyOf = cfg => ({
+  ...cfg,
+  apiKey: undefined,
+  apiKeyMasked: mask(cfg.apiKey),
+  canEdit: false,
+  sources: Object.fromEntries(
+    Object.entries(settings.kalodataOverlay()).map(([k, v]) => [k, v === null ? 'env' : 'db'])
+  ),
+});
+
+/** 首页榜单：只读缓存；没配置或没缓存时给出明确状态，不阻塞页面 */
+r.get('/rank/videos', requireUser, async (req, res) => {
+  const snap = kalodata.getSnapshot();
+  if (snap.configured && !snap.ready && !snap.refreshing) {
+    // 首次打开：后台拉一次，前端稍后自己再取
+    kalodata.refreshAll({ reason: 'first-view' }).catch(e => console.warn('[kalodata] 首次刷新失败:', e.message));
+  }
+  res.json(snap);
+});
+
+r.post('/rank/refresh', requireUser, requireAdmin, async (req, res) => {
+  try {
+    const result = await kalodata.refreshAll({ reason: `manual:${req.user.name}` });
+    res.json({ ...result, snapshot: kalodata.getSnapshot() });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || '刷新失败' });
+  }
+});
+
+/* ---------------- 设置 ---------------- */
+r.get('/settings/kalodata', requireUser, (req, res) => {
+  const cfg = settings.getKalodata();
+  const snap = kalodata.getSnapshot();
+  res.json({
+    ...keyOf(cfg),
+    canEdit: req.user.role === 'admin',
+    regions: kalodata.REGIONS,
+    currencies: kalodata.CURRENCIES,
+    lastRunAt: snap.lastRunAt,
+    lastError: snap.lastError,
+    categoriesState: snap.categories.map(c => ({ name: c.name, id: c.id, count: c.items.length, fetchedAt: c.fetchedAt, error: c.error })),
+  });
+});
+
+const CAT_NAME_MAX = 20;
+
+function normalizeCategories(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const item of raw.slice(0, 8)) {
+    const name = String(item?.name || '').trim().slice(0, CAT_NAME_MAX);
+    const id = String(item?.id || '').replace(/\D/g, '').slice(0, 24);
+    if (!name) continue;
+    out.push({ name, id });
+  }
+  return out;
+}
+
+r.put('/settings/kalodata', requireUser, requireAdmin, (req, res) => {
+  const body = req.body || {};
+  const errors = [];
+  const toSave = {};
+
+  if ('kalodata_api_key' in body) {
+    const v = String(body.kalodata_api_key ?? '').trim();
+    if (v && (v.length > 200 || /\s/.test(v))) errors.push('API Key：不能含空格，且长度不超过 200');
+    else toSave.kalodata_api_key = v;   // '' = 明确清除，不回退环境变量
+  }
+  if ('kalodata_region' in body) {
+    const v = String(body.kalodata_region || '').toUpperCase();
+    if (!kalodata.REGIONS.includes(v)) errors.push('市场：不支持的 country code');
+    else toSave.kalodata_region = v;
+  }
+  if ('kalodata_currency' in body) {
+    const v = String(body.kalodata_currency || '').toUpperCase();
+    if (!kalodata.CURRENCIES.includes(v)) errors.push('币种：不支持');
+    else toSave.kalodata_currency = v;
+  }
+  if ('kalodata_language' in body) {
+    const v = String(body.kalodata_language || '').trim();
+    if (!/^[a-z]{2}-[A-Z]{2}$/.test(v)) errors.push('语言：格式如 zh-CN / en-US');
+    else toSave.kalodata_language = v;
+  }
+  if ('kalodata_days' in body) {
+    const v = Number(body.kalodata_days);
+    if (!Number.isInteger(v) || v < 1 || v > 30) errors.push('统计天数：1 - 30 的整数');
+    else toSave.kalodata_days = String(v);
+  }
+  if ('kalodata_refresh_minutes' in body) {
+    const v = Number(body.kalodata_refresh_minutes);
+    if (!Number.isFinite(v) || v < 15 || v > 1440) errors.push('刷新间隔：15 - 1440 分钟');
+    else toSave.kalodata_refresh_minutes = String(Math.round(v));
+  }
+  if ('kalodata_categories' in body) {
+    const cats = normalizeCategories(body.kalodata_categories);
+    if (!cats) errors.push('类目：格式不正确');
+    else if (!cats.length) errors.push('类目：至少保留一个');
+    else toSave.kalodata_categories = JSON.stringify(cats);
+  }
+
+  if (errors.length) return res.status(400).json({ error: errors.join('；') });
+  if (!Object.keys(toSave).length) return res.status(400).json({ error: '没有要保存的项' });
+
+  for (const [key, value] of Object.entries(toSave)) settings.set(key, value, req.user.id);
+  console.log(`[settings] ${req.user.name} 更新 Kalodata 榜单配置: ${Object.keys(toSave).join(', ')}`);
+
+  // 保存后如果条件齐了，后台预热一次（不阻塞保存响应）
+  const cfg = settings.getKalodata();
+  if (cfg.apiKey && cfg.categories.some(c => c.id)) {
+    kalodata.refreshAll({ reason: 'after-save' }).catch(e => console.warn('[kalodata] 保存后刷新失败:', e.message));
+  }
+
+  const snap = kalodata.getSnapshot();
+  res.json({
+    ok: true,
+    saved: Object.keys(toSave),
+    ...keyOf(cfg),
+    canEdit: true,
+    regions: kalodata.REGIONS,
+    currencies: kalodata.CURRENCIES,
+    lastRunAt: snap.lastRunAt,
+    lastError: snap.lastError,
+    categoriesState: snap.categories.map(c => ({ name: c.name, id: c.id, count: c.items.length, fetchedAt: c.fetchedAt, error: c.error })),
+  });
+});
+
+r.post('/settings/kalodata/test', requireUser, requireAdmin, async (req, res) => {
+  try {
+    res.json(await kalodata.testConnection());
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || '测试失败' });
+  }
+});
+
+r.post('/rank/categories/resolve', requireUser, requireAdmin, async (req, res) => {
+  try {
+    res.json(await kalodata.resolveCategories());
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || '识别失败' });
+  }
+});
+
+module.exports = r;

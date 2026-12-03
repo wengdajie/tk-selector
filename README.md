@@ -327,6 +327,19 @@ AI 接入走 OpenAI 兼容协议，默认指向 [grsai.com](https://grsai.com/) 
 - **公网地址怎么填**：钉钉 / 企微客户端要自己从公网拉图，NAS 内网地址（192.168.x.x）它们打不开。所以需要给工作台一个公网可达的地址：DDNS 域名、反向代理（Nginx / 群晖反代）、内网穿透（frp / cloudflared）任一种都行，填到「公网访问地址」即可。不填 = 只发文字列表（旧行为），不影响推送本身
 - 环境变量 `NOTIFY_*` 是出厂默认，界面保存过的项优先
 
+### TikTok 视频榜单（Kalodata）
+
+首页（工作仪表盘）KPI 下方新增「TikTok 视频榜单」，默认看 **过去 15 天**、按成交金额降序的 TikTok Shop 热销视频，类目分「保护壳 / 屏幕保护膜 / 皮肤」三个 tab，每个 tab 取 Top 10：
+
+- **展示字段**：排名、视频标题、达人、成交金额、播放、点赞、成交增长率、发布时间、是否广告；点一行用系统浏览器打开 TikTok 原视频
+- **数据源**：Kalodata OpenAPI `POST /openapi/v1/tiktok/video/rank`，请求头 `secret-key`；类目用 `category_ids`，日期用 `yyyy-MM-dd~yyyy-MM-dd`（跨度 ≤ 30 天）
+- **配置入口**：管理员「系统 → 系统设置 → TikTok 视频榜单」：API Key（打码回显）、市场 `region`、币种、返回语言、统计天数（1-30）、刷新间隔（15 分钟起）、类目列表
+- **类目自动识别**：点「🪄 自动识别类目」会拉取 Kalodata「手机与数码（601739）」下的二/三级类目，按名称匹配「保护壳 / 屏幕保护膜 / 皮肤」并回填 ID；匹配不准可以直接改，输入框会列出候选类目
+- **定时刷新**：后台按间隔**串行**拉取（3 个类目 ≈ 3 次请求，避开 10 请求/10 秒限流），结果写入 `rank_cache` 表；首页只读缓存，打开页面不会消耗 API 额度
+- **失败不丢数据**：某个类目刷新失败时保留上一次成功数据，只在榜单底部和设置页提示错误；Key 失效会明确提示「API Key 无效或没有该接口权限」
+- 环境变量 `KALODATA_*` 是出厂默认，界面保存过的项优先、立即生效
+- 接口按调用次数计费（Kalodata 侧 0.1 积分/次），建议刷新间隔不低于 15 分钟
+
 ---
 
 ## 在线升级（从 GitHub 拉新版）
@@ -423,6 +436,13 @@ data/
 | `AI_MODEL`       | gpt-4o                     | 多模态模型名，需支持图片输入（如 `gpt-4o`、`gemini-2.5-flash` 等） |
 | `AI_FRAMES`      | 6                          | 每条视频抽几张关键帧（3-10，越多越准也越贵）                        |
 | `AI_TIMEOUT_MS`  | 300000                     | 单次模型调用超时（慢模型可调大；界面里有「单次拆解超时」）                  |
+| `KALODATA_BASE_URL` | <https://www.kalodata.com> | Kalodata OpenAPI 地址（一般不用改） |
+| `KALODATA_API_KEY` | 空 | Kalodata Key 的出厂默认；**建议直接在「系统设置 → TikTok 视频榜单」里填** |
+| `KALODATA_REGION` | US | 榜单市场：US / GB / ID / TH / VN / MY / PH / SG / JP 等 |
+| `KALODATA_LANGUAGE` | zh-CN | 返回文本语言（zh-CN / en-US） |
+| `KALODATA_CURRENCY` | USD | 成交金额币种 |
+| `KALODATA_DAYS` | 15 | 统计窗口（过去 N 天，最多 30） |
+| `KALODATA_REFRESH_MINUTES` | 60 | 定时刷新间隔（分钟，最短 15） |
 | `NOTIFY_ENABLED` | 1                          | 群通知总开关（出厂默认；管理员可在「系统设置」里改，界面值优先）                |
 | `NOTIFY_TYPE`    | wecom                      | 机器人类型：`wecom` / `feishu` / `dingtalk`           |
 | `NOTIFY_URL`     | 空                          | 群机器人 Webhook 地址（建议直接在「系统设置」界面里填）                |

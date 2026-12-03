@@ -2081,3 +2081,109 @@ select { appearance: none; cursor: pointer; }
 .po-list { max-width: 760px; }
 .po-row { max-width: 760px; }
 .po-card { padding: 14px 16px; }
+
+/* ========================= TikTok 视频榜单（Kalodata） ========================= */
+.kt-card { padding: 0; overflow: hidden; }
+.kt-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 14px 10px; border-bottom: 1px solid var(--line); }
+.kt-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.kt-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 11px; border-radius: 99px;
+  border: 1px solid var(--line); background: var(--panel-2);
+  color: var(--tx2); font-size: 11.5px; cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.kt-tab:hover { color: var(--tx); border-color: var(--brand); }
+.kt-tab.on { background: var(--brand); border-color: var(--brand); color: #fff; }
+.kt-tab em {
+  font-style: normal; font-size: 10px; padding: 1px 5px; border-radius: 99px;
+  background: rgba(127, 127, 127, .18); color: inherit; opacity: .85;
+}
+.kt-tab.on em { background: rgba(255, 255, 255, .25); }
+.kt-meta { font-size: 10.5px; color: var(--tx3); white-space: nowrap; }
+.kt-refresh { flex: none; }
+
+.kt-table { display: flex; flex-direction: column; }
+.kt-row {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) 92px 76px 64px 58px;
+  gap: 10px; align-items: center;
+  padding: 9px 14px;
+  border-top: 1px solid var(--line);
+  text-decoration: none; color: inherit;
+}
+.kt-row.kt-head {
+  border-top: 0; padding-top: 8px; padding-bottom: 6px;
+  font-size: 10px; letter-spacing: .3px; color: var(--tx3);
+  background: var(--panel-2);
+}
+.kt-row.kt-item { transition: background .12s; }
+.kt-row.kt-item:hover { background: var(--panel-2); }
+.kt-no { font-size: 11px; font-weight: 700; color: var(--tx3); font-variant-numeric: tabular-nums; }
+.kt-no.kt-top { color: var(--brand); }
+.kt-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.kt-title {
+  font-size: 12px; color: var(--tx); line-height: 1.35;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kt-sub { font-size: 10px; color: var(--tx3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kt-num {
+  font-size: 11.5px; text-align: right; color: var(--tx2);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.kt-up { color: var(--danger); }    /* 涨 = 红 */
+.kt-down { color: var(--ok); }      /* 跌 = 绿 */
+.kt-foot {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  padding: 9px 14px; border-top: 1px solid var(--line);
+  font-size: 10px; color: var(--tx3);
+}
+.kt-warn { color: var(--gold, #E8B341); }
+.kt-empty { padding: 26px 18px; text-align: center; }
+.kt-empty b { display: block; font-size: 12.5px; color: var(--tx); margin-bottom: 5px; }
+.kt-empty p { font-size: 11px; color: var(--tx3); line-height: 1.6; margin: 0 auto 10px; max-width: 520px; }
+.kt-empty.err b { color: var(--danger); }
+.kt-setup { display: flex; align-items: center; gap: 14px; padding: 18px; flex-wrap: wrap; }
+.kt-setup-ico {
+  width: 42px; height: 42px; flex: none; border-radius: 12px;
+  display: grid; place-items: center; color: #fff;
+  background: linear-gradient(140deg, var(--brand), var(--brand-2, #FF8A5B));
+}
+.kt-setup > div:nth-child(2) { flex: 1; min-width: 220px; }
+.kt-setup b { font-size: 12.5px; }
+.kt-setup p { font-size: 11px; color: var(--tx3); line-height: 1.6; margin-top: 3px; }
+
+/* 设置页类目编辑 */
+.kt-cats { display: flex; flex-direction: column; gap: 8px; }
+.kt-cat-row {
+  display: grid; grid-template-columns: minmax(90px, .8fr) minmax(120px, 1.2fr) auto 26px;
+  gap: 8px; align-items: center;
+}
+.kt-cat-row input { height: 32px; }
+.kt-cat-row:only-child .kt-x { visibility: hidden; }   /* 只剩一个类目时不给删 */
+.kt-cat-meta { font-size: 10.5px; color: var(--tx3); white-space: nowrap; }
+.kt-x {
+  width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--line);
+  background: transparent; color: var(--tx3); cursor: pointer; line-height: 1;
+}
+.kt-x:hover { color: var(--danger); border-color: var(--danger); }
+.kt-cat-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+
+@media (max-width: 720px) {
+  .kt-row { grid-template-columns: 24px minmax(0, 1fr) 78px 52px 50px; gap: 7px; padding: 8px 10px; }
+  .kt-row > :nth-child(5) { display: none; }   /* 手机上隐藏点赞，保留金额/播放/增长 */
+  .kt-bar { padding: 10px; }
+  .kt-meta { display: none; }
+  .kt-cat-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 26px; }
+  .kt-cat-meta { display: none; }
+}
+
+/* 手机端：仪表盘各分区允许收缩，避免固定列宽的卡片把整页撑出屏幕 */
+@media (max-width: 720px) {
+  .dash { grid-template-columns: minmax(0, 1fr); }
+  .dash-sec, .dash-sec > *, .kpi-grid, .kpi { min-width: 0; }
+  .greeting { flex-wrap: wrap; }
+  .greeting-side { width: 100%; justify-content: space-between; gap: 12px; }
+  .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .kt-card { min-width: 0; }
+}

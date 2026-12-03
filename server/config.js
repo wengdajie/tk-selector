@@ -46,6 +46,23 @@ module.exports = {
     timeoutMs: Number(process.env.AI_TIMEOUT_MS || 300000),   // 拆解一次要传多张图 + 长 prompt，120s 对慢模型不够
   },
 
+  // ---- TikTok 视频榜单（Kalodata OpenAPI）----
+  kalodata: {
+    baseUrl: (process.env.KALODATA_BASE_URL || 'https://www.kalodata.com').replace(/\/+$/, ''),
+    apiKey: process.env.KALODATA_API_KEY || '',
+    region: process.env.KALODATA_REGION || 'US',
+    language: process.env.KALODATA_LANGUAGE || 'zh-CN',
+    currency: process.env.KALODATA_CURRENCY || 'USD',
+    days: Math.min(30, Math.max(1, Number(process.env.KALODATA_DAYS || 15))),
+    refreshMinutes: Math.max(15, Number(process.env.KALODATA_REFRESH_MINUTES || 60)),
+    // 出厂类目：ID 留空，由设置页「自动识别」按名称从 Kalodata 类目树里补全
+    categories: [
+      { name: '保护壳', id: '' },
+      { name: '屏幕保护膜', id: '' },
+      { name: '皮肤', id: '' },
+    ],
+  },
+
   // ---- 群通知（企业微信 / 飞书 / 钉钉 群机器人 webhook）----
   notify: {
     enabled: String(process.env.NOTIFY_ENABLED || '1') !== '0',
