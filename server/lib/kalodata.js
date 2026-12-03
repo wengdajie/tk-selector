@@ -209,6 +209,64 @@ function findCachedVideo(videoId) {
   return null;
 }
 
+/* ---------------- 视频详情（销量 / GPM / 逐日趋势） ---------------- */
+const DETAIL_TTL_MS = 6 * 3600 * 1000;
+const getDetailStmt = db.prepare('SELECT payload, fetched_at FROM rank_detail WHERE video_id = ?');
+const putDetailStmt = db.prepare(`
+  INSERT INTO rank_detail (video_id, payload, fetched_at) VALUES (?,?,?)
+  ON CONFLICT(video_id) DO UPDATE SET payload=excluded.payload, fetched_at=excluded.fetched_at
+`);
+
+async function videoDetail(videoId, { force = false } = {}) {
+  const id = String(videoId);
+  if (!force) {
+    const row = getDetailStmt.get(id);
+    if (row && Date.now() - row.fetched_at < DETAIL_TTL_MS) {
+      try { return JSON.parse(row.payload); } catch { /* 重新拉 */ }
+    }
+  }
+  const cfg = settings.getKalodata();
+  const json = await post('/openapi/v1/tiktok/video/detail', {
+    region: cfg.region,
+    language: cfg.language,
+    currency: cfg.currency,
+    date_range: dateRange(cfg.days).text,
+    video_id: id,
+    need_extra: true,
+  }, { cfg });
+  const data = json.data && typeof json.data === 'object' ? json.data : {};
+  putDetailStmt.run(id, JSON.stringify(data), Date.now());
+  return data;
+}
+
+/**
+ * 批量取详情：只允许榜单缓存里存在的 video_id（防止被拿来刷接口额度），
+ * 4 路并发，单个失败只影响自己。
+ */
+async function getDetails(videoIds = []) {
+  const list = [...new Set((Array.isArray(videoIds) ? videoIds : []).map(String))].slice(0, 20);
+  if (!list.length) return {};
+
+  const known = new Set();
+  for (const row of db.prepare('SELECT payload FROM rank_cache').all()) {
+    try {
+      for (const it of JSON.parse(row.payload).items || []) known.add(String(it.video_id));
+    } catch { /* ignore */ }
+  }
+  const ids = list.filter(id => known.has(id));
+  const out = {};
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < ids.length) {
+      const id = ids[cursor++];
+      try { out[id] = await videoDetail(id); }
+      catch (e) { out[id] = { error: e.message }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
+  return out;
+}
+
 /** 连通性测试：不依赖类目 ID，先确认 Key 能用 */
 async function testConnection() {
   const cfg = settings.getKalodata();
@@ -324,5 +382,6 @@ function startScheduler() {
 module.exports = {
   REGIONS, CURRENCIES, PHONE_PARENT_ID,
   dateRange, rankVideos, refreshAll, getSnapshot, testConnection, resolveCategories, findCachedVideo,
+  videoDetail, getDetails,
   startScheduler, state,
 };

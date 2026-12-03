@@ -25,9 +25,18 @@ const mask = key => {
   return `${k.slice(0, 3)}••••${k.slice(-4)}`;
 };
 
+const downloadState = cfg => {
+  const ytdlp = !!tiktokdl.ytdlpBin();
+  return {
+    resolver: !!cfg.resolverUrl,
+    ytdlp,
+    proxy: !!cfg.downloadProxy,
+    ready: !!cfg.resolverUrl || ytdlp,
+  };
+};
+
 const keyOf = cfg => {
   const { apiKey, resolverKey, ...rest } = cfg;
-  const ytdlp = !!tiktokdl.ytdlpBin();
   return {
     ...rest,
     apiKey: undefined,
@@ -35,12 +44,7 @@ const keyOf = cfg => {
     resolverKey: undefined,
     resolverKeyMasked: mask(resolverKey),
     hasResolverKey: !!resolverKey,
-    download: {
-      resolver: !!cfg.resolverUrl,
-      ytdlp,
-      proxy: !!cfg.downloadProxy,
-      ready: !!cfg.resolverUrl || ytdlp,
-    },
+    download: downloadState(cfg),
     canEdit: false,
     sources: Object.fromEntries(
       Object.entries(settings.kalodataOverlay()).map(([k, v]) => [k, v === null ? 'env' : 'db'])
@@ -48,9 +52,12 @@ const keyOf = cfg => {
   };
 };
 
+/** 榜单快照附上下载通道状态：前端据此决定用服务端代理播放还是 TikTok 官方播放器 */
+const snapshotWithDownload = () => ({ ...kalodata.getSnapshot(), download: downloadState(settings.getKalodata()) });
+
 /** 首页榜单：只读缓存；没配置或没缓存时给出明确状态，不阻塞页面 */
 r.get('/rank/videos', requireUser, async (req, res) => {
-  const snap = kalodata.getSnapshot();
+  const snap = snapshotWithDownload();
   if (snap.configured && !snap.ready && !snap.refreshing) {
     // 首次打开：后台拉一次，前端稍后自己再取
     kalodata.refreshAll({ reason: 'first-view' }).catch(e => console.warn('[kalodata] 首次刷新失败:', e.message));
@@ -61,7 +68,7 @@ r.get('/rank/videos', requireUser, async (req, res) => {
 r.post('/rank/refresh', requireUser, requireAdmin, async (req, res) => {
   try {
     const result = await kalodata.refreshAll({ reason: `manual:${req.user.name}` });
-    res.json({ ...result, snapshot: kalodata.getSnapshot() });
+    res.json({ ...result, snapshot: snapshotWithDownload() });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message || '刷新失败' });
   }
@@ -192,6 +199,45 @@ r.post('/rank/categories/resolve', requireUser, requireAdmin, async (req, res) =
     res.json(await kalodata.resolveCategories());
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message || '识别失败' });
+  }
+});
+
+/* ---------------- 视频详情 / 封面 / 在线播放 ---------------- */
+
+/** 批量补详情（销量 / GPM / 单次成交 / 逐日趋势）；只在打开榜单时按需调用，6 小时缓存 */
+r.post('/rank/details', requireUser, async (req, res) => {
+  try {
+    const items = await kalodata.getDetails(req.body?.ids);
+    res.json({ items });
+  } catch (e) {
+    res.status(e.status || 502).json({ error: e.message || '详情拉取失败' });
+  }
+});
+
+/** 封面：解析接口返回 cover 时落盘缓存；没有解析接口则 404，前端用占位图 */
+r.get('/rank/videos/:videoId/cover', requireUser, async (req, res) => {
+  const v = kalodata.findCachedVideo(req.params.videoId);
+  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频' });
+  try {
+    const file = await tiktokdl.ensureCover(v);
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.sendFile(file);
+  } catch (e) {
+    res.status(e.status || 404).json({ error: e.message || '没有封面' });
+  }
+});
+
+/** 在线播放：服务端缓存成片后用 Range 流式返回，不依赖浏览器直连 TikTok */
+r.get('/rank/videos/:videoId/play', requireUser, async (req, res) => {
+  const v = kalodata.findCachedVideo(req.params.videoId);
+  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频' });
+  try {
+    const file = await tiktokdl.ensureCachedVideo(v);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(file);
+  } catch (e) {
+    if (res.headersSent) return res.destroy();
+    res.status(e.status || 502).json({ error: e.message || '播放失败' });
   }
 });
 

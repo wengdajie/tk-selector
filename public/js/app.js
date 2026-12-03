@@ -80,6 +80,8 @@ const S = {
   ai: null,
   rank: null,          // Kalodata TikTok 视频榜单缓存
   rankCat: 0,          // 当前选中的类目 tab
+  rankDetails: {},     // video_id -> 详情（销量 / GPM / 趋势）
+  rankDetailLoading: new Set(),
 };
 
 const VIEW_META = {
@@ -1062,7 +1064,10 @@ function renderRankView() {
       body.replaceChildren(el('div', { class: 'kt-empty err' },
         el('b', {}, '这次刷新失败了，下面是上一次的数据'),
         el('p', {}, c.error)));
-      if (c.items.length) body.append(renderRankRows(c.items, r.currency));
+      if (c.items.length) {
+        body.append(renderRankRows(c.items, r.currency));
+        hydrateRankDetails(c.items);
+      }
       return;
     }
     if (!c.items.length) {
@@ -1072,6 +1077,7 @@ function renderRankView() {
       return;
     }
     body.replaceChildren(renderRankRows(c.items, r.currency));
+    hydrateRankDetails(c.items);
   };
   paint();
 
@@ -1105,6 +1111,7 @@ function renderRankView() {
   view.append(el('div', { class: 'rank-page' },
     el('section', { class: 'panel-card kt-card' },
       el('div', { class: 'kt-bar' }, tabs, el('span', { style: { flex: 1 } }), meta, refreshBtn),
+      el('div', { class: 'kt-swipe' }, '← 左右滑动查看全部指标 →'),
       body,
       el('div', { class: 'kt-foot' },
         `数据来源 Kalodata · ${r.region} · ${r.from} ~ ${r.to} · 按成交金额排序 · 每个类目 Top 10`,
@@ -1156,47 +1163,157 @@ async function saveRankVideo(v, btn) {
   }
 }
 
+function ktDur(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const m = Math.floor(n / 60);
+  const s = Math.round(n % 60);
+  return m ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
+}
+
+/** 逐日趋势 sparkline；全 0 或不足 2 个点返回空 */
+function ktSpark(values) {
+  const arr = (Array.isArray(values) ? values : []).map(Number).filter(Number.isFinite);
+  if (arr.length < 2 || arr.every(v => v === 0)) return '';
+  const w = 92, h = 26, pad = 3;
+  const max = Math.max(...arr), min = Math.min(...arr);
+  const span = max - min || 1;
+  const pts = arr.map((v, i) => {
+    const x = pad + (i / (arr.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((v - min) / span) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+}
+
+const ktMoney2 = (n, cur) => (CURRENCY_SIGN[cur] || (cur ? cur + ' ' : '')) + (Number(n) || 0).toFixed(2);
+const ktAvaColor = s => {
+  let h = 0;
+  for (const ch of String(s || '?')) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return `hsl(${h} 62% 48%)`;
+};
+
+function applyRankDetails() {
+  document.querySelectorAll('.kt-item[data-vid]').forEach(row => {
+    const d = S.rankDetails[row.dataset.vid];
+    if (!d || d.error) return;
+    const set = (k, text) => {
+      const n = row.querySelector(`[data-kd="${k}"]`);
+      if (n && text != null && text !== '') n.textContent = text;
+    };
+    if (d.duration) set('dur', ktDur(d.duration));
+    if (d.sales_volumn != null) set('sales', ktCount(d.sales_volumn));
+    if (d.video_gpm != null) set('gpm', ktMoney2(d.video_gpm, S.rank?.currency));
+    if (d.ad_cpa != null) set('cpa', ktMoney2(d.ad_cpa, S.rank?.currency));
+    const sp = row.querySelector('[data-kd="trend"]');
+    if (sp && !sp.dataset.done) {
+      const svg = ktSpark(d.revenue_trend);
+      if (svg) { sp.innerHTML = svg; sp.dataset.done = '1'; }
+    }
+  });
+}
+
+async function hydrateRankDetails(items) {
+  applyRankDetails();
+  const ids = items.slice(0, 10).map(v => String(v.video_id))
+    .filter(id => !S.rankDetails[id] && !S.rankDetailLoading.has(id));
+  if (!ids.length) return;
+  ids.forEach(id => S.rankDetailLoading.add(id));
+  try {
+    const r = await api('/rank/details', { method: 'POST', body: { ids } });
+    Object.assign(S.rankDetails, r.items || {});
+  } catch { /* 详情不是关键路径，失败就保持占位 */ }
+  finally { ids.forEach(id => S.rankDetailLoading.delete(id)); }
+  if (S.view === 'rank') applyRankDetails();
+}
+
+function openRankPlayer(v) {
+  const ready = !!S.rank?.download?.ready;
+  const id = encodeURIComponent(v.video_id);
+  const body = el('div', { class: 'kt-player' },
+    ready
+      ? el('video', {
+          class: 'kt-player-video', controls: true, playsinline: true, preload: 'metadata',
+          src: mediaUrl(`/api/rank/videos/${id}/play`),
+        })
+      : el('iframe', {
+          class: 'kt-player-frame',
+          src: `https://www.tiktok.com/embed/v2/${id}`,
+          allow: 'autoplay; encrypted-media; picture-in-picture',
+          allowfullscreen: true,
+        }),
+    el('div', { class: 'kt-player-meta' },
+      el('b', {}, v.video_title || '视频预览'),
+      el('span', {}, v.belonged_creator_handle ? `@${v.belonged_creator_handle}` : ''),
+    ),
+    ready
+      ? null
+      : el('p', { class: 'sethint' },
+          '当前用 TikTok 官方播放器在线预览；如果一直空白，说明这台设备访问不了 TikTok。配置「视频解析接口」后会改为服务端代理播放，不依赖本机网络。'),
+    el('div', { class: 'kt-player-acts' },
+      el('a', { class: 'btn btn-ghost sm', href: ktVideoUrl(v), target: '_blank', rel: 'noopener' }, '在 TikTok 打开'),
+      el('button', { class: 'btn btn-primary sm', onclick: e => saveRankVideo(v, e.currentTarget) }, '存素材库'),
+    ),
+  );
+  openModal({ title: '视频预览', body, wide: true });
+}
+
 function renderRankRows(items, currency) {
   const head = el('div', { class: 'kt-row kt-head' },
     el('span', {}, '#'),
-    el('span', {}, '视频 / 达人'),
+    el('span', {}, '视频内容'),
+    el('span', {}, '达人信息'),
     el('span', { class: 'kt-num' }, '成交金额'),
-    el('span', { class: 'kt-num' }, '播放'),
-    el('span', { class: 'kt-num' }, '点赞'),
-    el('span', { class: 'kt-num' }, '增长'),
+    el('span', { class: 'kt-num' }, '销量'),
+    el('span', { class: 'kt-num' }, '成交趋势'),
+    el('span', { class: 'kt-num' }, '观看次数'),
+    el('span', { class: 'kt-num' }, '千次观看成交额'),
+    el('span', { class: 'kt-num' }, '单次成交'),
     el('span', { class: 'kt-num' }, '操作'),
   );
   const rows = items.slice(0, 10).map((v, i) => {
-    const g = Number(v.revenue_growth_rate);
-    const growth = Number.isFinite(g) ? `${g > 0 ? '+' : ''}${g.toFixed(1)}%` : '—';
-    return el('div', { class: 'kt-row kt-item' },
+    const handle = String(v.belonged_creator_handle || '').replace(/^@/, '');
+    return el('div', { class: 'kt-row kt-item', dataset: { vid: String(v.video_id) } },
       el('span', { class: 'kt-no' + (i < 3 ? ' kt-top' : '') }, String(i + 1)),
       el('span', { class: 'kt-main' },
-        el('a', {
-          class: 'kt-title',
-          href: ktVideoUrl(v),
-          target: '_blank',
-          rel: 'noopener noreferrer',
-          title: v.video_title || '',
-        }, v.video_title || '（无标题）'),
-        el('span', { class: 'kt-sub' },
-          v.belonged_creator_handle ? `@${v.belonged_creator_handle}` : '达人未知',
-          v.publish_date ? ` · ${String(v.publish_date).slice(0, 10)}` : '',
-          v.ad ? ' · 广告' : ''),
+        el('span', {
+          class: 'kt-cover', title: '在线播放',
+          onclick: () => openRankPlayer(v),
+        },
+          el('img', {
+            src: mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/cover`),
+            loading: 'lazy', alt: '',
+            onerror: e => e.currentTarget.remove(),
+          }),
+          el('span', { class: 'kt-cover-ph' }, icon('play', 11)),
+          el('em', { class: 'kt-dur', 'data-kd': 'dur' }, ''),
+        ),
+        el('span', { class: 'kt-info' },
+          el('a', {
+            class: 'kt-title', href: ktVideoUrl(v), target: '_blank', rel: 'noopener noreferrer',
+            title: v.video_title || '',
+          }, v.video_title || '（无标题）'),
+          el('span', { class: 'kt-sub' },
+            v.publish_date ? String(v.publish_date).slice(0, 10) : '',
+            v.ad ? ' · 广告' : '',
+            v.ai_video ? ' · AI' : ''),
+        ),
       ),
-      el('span', { class: 'kt-num' }, ktMoney(v.revenue, currency)),
+      el('span', { class: 'kt-creator' },
+        el('span', { class: 'kt-ava', style: { background: ktAvaColor(handle) } },
+          (handle || '?').slice(0, 1).toUpperCase()),
+        el('span', { class: 'kt-handle' }, handle ? `@${handle}` : '—'),
+      ),
+      el('span', { class: 'kt-num kt-strong' }, ktMoney(v.revenue, currency)),
+      el('span', { class: 'kt-num', 'data-kd': 'sales' }, '—'),
+      el('span', { class: 'kt-spark', 'data-kd': 'trend' }, '—'),
       el('span', { class: 'kt-num' }, ktCount(v.views)),
-      el('span', { class: 'kt-num' }, ktCount(v.digg_count)),
-      el('span', { class: 'kt-num ' + (Number.isFinite(g) && g > 0 ? 'kt-up' : Number.isFinite(g) && g < 0 ? 'kt-down' : '') }, growth),
+      el('span', { class: 'kt-num', 'data-kd': 'gpm' }, '—'),
+      el('span', { class: 'kt-num', 'data-kd': 'cpa' }, '—'),
       el('span', { class: 'kt-acts' },
-        el('button', {
-          class: 'kt-act', type: 'button', title: '下载原片到本机',
-          onclick: e => { e.stopPropagation(); downloadRankVideo(v, e.currentTarget); },
-        }, '下载'),
-        el('button', {
-          class: 'kt-act kt-act-save', type: 'button', title: '转存到素材库（自动下载）',
-          onclick: e => { e.stopPropagation(); saveRankVideo(v, e.currentTarget); },
-        }, '存素材库'),
+        el('button', { class: 'kt-ico', type: 'button', title: '在线播放', onclick: () => openRankPlayer(v) }, icon('play', 13)),
+        el('button', { class: 'kt-ico', type: 'button', title: '下载原片', onclick: e => downloadRankVideo(v, e.currentTarget) }, icon('download', 13)),
+        el('button', { class: 'kt-ico kt-ico-save', type: 'button', title: '转存到素材库', onclick: e => saveRankVideo(v, e.currentTarget) }, '＋'),
       ),
     );
   });

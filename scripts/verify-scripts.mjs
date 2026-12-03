@@ -180,6 +180,21 @@ const kaloMock = http.createServer((req, res) => {
         ],
       });
     }
+    if (req.url.endsWith('/video/detail')) {
+      kaloCalls.push({ type: 'detail', body, at: Date.now() });
+      return reply(200, {
+        success: true,
+        data: {
+          video_id: body.video_id,
+          video_title: '详情视频',
+          duration: 43.9,
+          sales_volumn: 490,
+          video_gpm: 23.36,
+          ad_cpa: 38.18,
+          revenue_trend: [0, 0, 3240, 9558, 7614, 10530, 18630, 11340, 5670, 9396, 3402],
+        },
+      });
+    }
     if (req.url.endsWith('/category/rank')) {
       kaloCalls.push({ type: 'category', body, at: Date.now() });
       return reply(200, {
@@ -866,6 +881,7 @@ for (let i = 0; i < 40; i++) {
   await sleep(300);
 }
 ok(kdSnap?.ready === true, '榜单缓存拉取成功');
+ok(kdSnap?.download?.ready === true, '榜单快照带下载通道状态（前端据此选播放器）');
 ok(kdSnap?.days === 15, '统计窗口为过去 15 天', String(kdSnap?.days));
 const kdSpan = (new Date(kdSnap.to) - new Date(kdSnap.from)) / 86400000;
 ok(kdSpan === 14, '日期范围覆盖 15 个自然日（首尾差 14 天）', `${kdSnap.from}~${kdSnap.to}`);
@@ -893,6 +909,13 @@ ok(kdTest.status === 200 && kdTest.data.ok === true, '测试连接成功');
 const kdNow = await call('/settings/kalodata', { uid });
 ok(kdNow.data.download?.ready === true, '配置解析接口后下载通道就绪');
 const dlItem = kdSnap.categories[0].items[0];
+const detailRes = await call('/rank/details', {
+  method: 'POST', uid,
+  body: { ids: [dlItem.video_id, 'not-in-cache'] },
+});
+ok(detailRes.status === 200 && detailRes.data.items?.[dlItem.video_id]?.sales_volumn === 490,
+  '详情补全销量 / GPM / 逐日趋势');
+ok(!detailRes.data.items?.['not-in-cache'], '不在榜单里的 video_id 不会触发详情请求');
 const shaOf = b => crypto.createHash('sha256').update(b).digest('hex');
 const dlRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/download?t=${encodeURIComponent(mediaToken)}`);
 const dlBuf = Buffer.from(await dlRes.arrayBuffer());
@@ -922,6 +945,8 @@ await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key:
 await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_resolver_url: '' } });
 const noChannel = await call(`/rank/videos/${dlItem.video_id}/download`, { uid });
 ok(noChannel.status === 501, '没有下载通道时明确报 501', String(noChannel.status));
+const noPlay = await call(`/rank/videos/${dlItem.video_id}/play`, { uid });
+ok(noPlay.status === 501, '没有下载通道时在线播放明确报 501', String(noPlay.status));
 await call('/settings/kalodata', {
   method: 'PUT', uid,
   body: { kalodata_resolver_url: `http://127.0.0.1:${dlPort}/resolve?url={url}` },
@@ -932,11 +957,16 @@ const htmlKd = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
 ok(appjsKd.includes('loadRank') && appjsKd.includes('renderRankView')
   && appjsKd.includes('downloadRankVideo') && appjsKd.includes('saveRankVideo'),
   '榜单独立视图 + 下载/转存入口已接入');
+ok(appjsKd.includes('hydrateRankDetails') && appjsKd.includes('openRankPlayer')
+  && appjsKd.includes('/rank/details'),
+  '详情补全 + 在线播放器已接入');
 ok(htmlKd.includes('data-view="rank"'), '左侧导航与手机底栏有 TikTok 榜单入口');
 ok(!appjsKd.includes('dashSection(\'TikTok 视频榜单\''), '首页不再展示榜单（已改为独立入口）');
 const cssKd = fs.readFileSync(path.join(root, 'public', 'css', 'app.css'), 'utf8');
 ok(appjsKd.includes("' kt-top'") && cssKd.includes('.kt-no.kt-top'),
   '前三名徽标用专属类名，避免撞上全局 .top 顶部栏（否则标题会被玻璃层盖住）');
+ok(cssKd.includes('.kt-cover') && cssKd.includes('.kt-spark') && cssKd.includes('.kt-player-video'),
+  '封面 / 趋势图 / 播放器样式已就位');
 
 const libSample = mkSample('qc-lib.mp4', '320x240', 1.2);
 const thumbSample = mkSample('qc-thumb.mp4', '360x640', 1.5);

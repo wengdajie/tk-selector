@@ -137,6 +137,13 @@ CREATE TABLE IF NOT EXISTS rank_cache (
   fetched_at INTEGER NOT NULL,
   error      TEXT
 );
+
+-- v1.16.0：榜单视频详情（销量 / GPM / 单次成交 / 逐日趋势），6 小时缓存
+CREATE TABLE IF NOT EXISTS rank_detail (
+  video_id   TEXT PRIMARY KEY,
+  payload    TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL
+);
 `);
 
 // ---------- 轻量迁移 ----------

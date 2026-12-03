@@ -63,7 +63,7 @@ async function resolveViaApi(url) {
       { status: 502 },
     );
   }
-  const pick = json?.data?.play
+  const play = json?.data?.play
     || json?.data?.hdplay
     || json?.data?.video?.play_addr?.url_list?.[0]
     || json?.data?.url
@@ -71,10 +71,21 @@ async function resolveViaApi(url) {
     || json?.url
     || json?.video_url
     || json?.data?.downurl;
-  if (!pick || !/^https?:\/\//.test(String(pick))) {
+  if (!play || !/^https?:\/\//.test(String(play))) {
     throw Object.assign(new Error('解析接口没有返回可下载地址（约定字段：data.play / data.url / play / url）'), { status: 502 });
   }
-  return String(pick);
+  const coverRaw = json?.data?.cover
+    || json?.data?.origin_cover
+    || json?.data?.video?.cover?.url_list?.[0]
+    || json?.data?.video?.origin_cover?.url_list?.[0]
+    || json?.cover
+    || json?.thumbnail
+    || json?.thumbnail_url
+    || '';
+  return {
+    play: String(play),
+    cover: /^https?:\/\//.test(String(coverRaw)) ? String(coverRaw) : '',
+  };
 }
 
 /** 流式落盘，避免把整条视频读进内存 */
@@ -149,8 +160,8 @@ async function downloadVideo(video) {
 
   // 1) 自建解析接口优先：返回的直链通常也是自建的，NAS 能直连
   if (cfg.resolverUrl) {
-    const direct = await resolveViaApi(url);
-    await fetchToFile(direct, dest);
+    const src = await resolveViaApi(url);
+    await fetchToFile(src.play, dest);
     return { file: dest, via: 'resolver' };
   }
 
@@ -169,6 +180,47 @@ async function downloadVideo(video) {
   ), { status: 501 });
 }
 
+const safeId = id => String(id || '').replace(/[^\w-]/g, '');
+const videoCacheDir = path.join(config.dataDir, 'cache', 'rank-video');
+const coverCacheDir = path.join(config.dataDir, 'cache', 'rank-cover');
+
+/** 在线播放用的缓存片：同一视频 2 小时内只下载一次，支持 Range 拖动 */
+async function ensureCachedVideo(video, ttlMs = 2 * 3600 * 1000) {
+  const file = path.join(videoCacheDir, `${safeId(video.video_id)}.mp4`);
+  try {
+    const st = fs.statSync(file);
+    if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
+  } catch { /* 未缓存 */ }
+  const out = await downloadVideo(video);
+  fs.mkdirSync(videoCacheDir, { recursive: true });
+  try {
+    fs.renameSync(out.file, file);
+  } catch {
+    await fs.promises.copyFile(out.file, file);
+    cleanup(out.file);
+  }
+  return file;
+}
+
+/** 封面缓存：解析接口若返回 cover / origin_cover，就落到本地，避免每次回源 */
+async function ensureCover(video, ttlMs = 24 * 3600 * 1000) {
+  const file = path.join(coverCacheDir, `${safeId(video.video_id)}.jpg`);
+  try {
+    const st = fs.statSync(file);
+    if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
+  } catch { /* 未缓存 */ }
+  if (!settings.getKalodata().resolverUrl) {
+    throw Object.assign(new Error('封面需要配置视频解析接口（或已在解析结果里返回 cover）'), { status: 404 });
+  }
+  const src = await resolveViaApi(pageUrl(video));
+  if (!src.cover) {
+    throw Object.assign(new Error('解析接口没有返回封面地址（cover / origin_cover）'), { status: 404 });
+  }
+  fs.mkdirSync(coverCacheDir, { recursive: true });
+  await fetchToFile(src.cover, file, 25000);
+  return file;
+}
+
 function cleanup(file) {
   try { fs.unlinkSync(file); } catch { /* ignore */ }
 }
@@ -179,4 +231,7 @@ function fileNameOf(video) {
   return `${(base || 'tiktok').slice(0, 80)}.mp4`;
 }
 
-module.exports = { pageUrl, downloadVideo, cleanup, resolveViaApi, ytdlpBin, fileNameOf };
+module.exports = {
+  pageUrl, downloadVideo, cleanup, resolveViaApi, ytdlpBin, fileNameOf,
+  ensureCachedVideo, ensureCover,
+};

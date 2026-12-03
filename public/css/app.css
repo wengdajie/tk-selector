@@ -2209,3 +2209,77 @@ select { appearance: none; cursor: pointer; }
   .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
   .kt-card { min-width: 0; }
 }
+
+/* ================= v1.16 榜单表格：图2 风格（封面 / 达人 / 销量 / 趋势 / GPM） ================= */
+.kt-row {
+  grid-template-columns: 30px minmax(220px, 1fr) 112px 92px 62px 98px 80px 92px 72px 100px;
+  gap: 8px;
+}
+.kt-main { flex-direction: row; align-items: center; gap: 9px; }
+.kt-cover {
+  position: relative; width: 40px; height: 56px; flex: none;
+  border-radius: 8px; overflow: hidden; cursor: pointer;
+  background: linear-gradient(150deg, #2a2f45, #171a25);
+  display: grid; place-items: center;
+}
+.kt-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.kt-cover-ph { position: relative; z-index: 1; color: #fff; opacity: .9; }
+.kt-cover::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(180deg, transparent 55%, rgba(0, 0, 0, .45));
+}
+.kt-dur {
+  position: absolute; right: 2px; bottom: 2px; z-index: 2;
+  font-style: normal; font-size: 8.5px; line-height: 1.5;
+  padding: 0 3px; border-radius: 3px;
+  background: rgba(0, 0, 0, .66); color: #fff;
+}
+.kt-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.kt-creator { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.kt-ava {
+  width: 22px; height: 22px; border-radius: 50%; flex: none;
+  display: grid; place-items: center; color: #fff;
+  font-size: 10px; font-weight: 700;
+}
+.kt-handle { font-size: 10.5px; color: var(--tx2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kt-spark { color: var(--brand); display: flex; justify-content: center; align-items: center; font-size: 11px; }
+.kt-strong { color: var(--tx); font-weight: 600; }
+.kt-acts { gap: 4px; }
+.kt-ico {
+  width: 26px; height: 26px; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel-2);
+  color: var(--tx2); display: grid; place-items: center;
+  font-size: 14px; line-height: 1; padding: 0;
+}
+.kt-ico:hover { color: var(--brand); border-color: var(--brand); }
+.kt-ico:disabled { opacity: .5; cursor: default; }
+.kt-ico-save { color: var(--brand); font-weight: 700; }
+
+/* 播放弹窗 */
+.kt-player { display: flex; flex-direction: column; gap: 10px; }
+.kt-player-video { width: 100%; max-height: 70vh; background: #000; border-radius: 10px; }
+.kt-player-frame { width: 100%; height: min(70vh, 620px); border: 0; border-radius: 10px; background: #000; }
+.kt-player-meta { display: flex; flex-direction: column; gap: 2px; }
+.kt-player-meta b { font-size: 13px; }
+.kt-player-meta span { font-size: 11px; color: var(--tx3); }
+.kt-player-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* 窄屏：表格横向滚动，保留全部指标 */
+@media (max-width: 900px) {
+  .kt-body { overflow-x: auto; }
+  .kt-table { min-width: 1080px; }
+  .kt-row {
+    grid-template-columns: 30px minmax(220px, 1fr) 112px 92px 62px 98px 80px 92px 72px 100px;
+    gap: 8px;
+  }
+  .kt-row > :nth-child(4), .kt-row > :nth-child(5) { display: block; }
+  .kt-acts { flex-direction: row; align-items: center; }
+}
+
+.kt-swipe { display: none; }
+@media (max-width: 900px) {
+  .kt-swipe {
+    display: block; padding: 6px 12px 0;
+    font-size: 10px; color: var(--tx3); text-align: center;
+  }
+}
