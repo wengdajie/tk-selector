@@ -17,6 +17,7 @@ services:
       ADMIN_NAME: 管理员
       # ACCESS_CODE: "改这里"  # 可选：设置后新增/删除成员需要口令
       MAX_UPLOAD_MB: "8192"
+      KALODATA_MAX_PAGES: "2"   # 每类目翻页上限：2页×100=200条；rank 接口按返回行数计费，页数越少越省积分
       # ---- AI 脚本拆解（出厂默认值；部署后管理员在「系统设置」界面里改，立即生效）----
       AI_ENABLED: "1"
       AI_BASE_URL: https://api.grsai.com/v1
