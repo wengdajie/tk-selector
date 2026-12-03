@@ -196,6 +196,31 @@ function getSnapshot() {
   };
 }
 
+/**
+ * 取视频直链：Kalodata 官方 CDN（openapi-video.kalodata.com）签名地址。
+ * 该接口未出现在公开文档里，但用同一个 secret-key 可用；实测境内可直连，
+ * 因此作为下载/播放/封面的首选通道，解析接口与 yt-dlp 只作兜底。
+ */
+async function videoUrl(videoId) {
+  const cfg = settings.getKalodata();
+  if (!cfg.apiKey) {
+    const e = new Error('未配置 Kalodata API Key');
+    e.status = 400;
+    throw e;
+  }
+  const json = await post('/openapi/v1/tiktok/video/url', {
+    region: cfg.region,
+    language: cfg.language,
+    currency: cfg.currency,
+    video_id: String(videoId),
+  }, { cfg });
+  const url = json?.data?.video_url;
+  if (!url || !/^https?:\/\//.test(String(url))) {
+    throw Object.assign(new Error('Kalodata 没有返回可用的视频地址'), { status: 502 });
+  }
+  return { url: String(url), expiresAt: Number(json?.data?.expires_at) || 0 };
+}
+
 /** 从缓存里按 video_id 找一条视频（下载/转存用；标题等元数据以缓存为准，不信任前端） */
 function findCachedVideo(videoId) {
   const id = String(videoId || '');
@@ -382,6 +407,6 @@ function startScheduler() {
 module.exports = {
   REGIONS, CURRENCIES, PHONE_PARENT_ID,
   dateRange, rankVideos, refreshAll, getSnapshot, testConnection, resolveCategories, findCachedVideo,
-  videoDetail, getDetails,
+  videoDetail, getDetails, videoUrl,
   startScheduler, state,
 };

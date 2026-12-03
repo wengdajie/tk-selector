@@ -180,6 +180,17 @@ const kaloMock = http.createServer((req, res) => {
         ],
       });
     }
+    if (req.url.endsWith('/video/url')) {
+      kaloCalls.push({ type: 'url', body, at: Date.now() });
+      return reply(200, {
+        success: true,
+        data: {
+          video_id: body.video_id,
+          video_url: `http://127.0.0.1:${dlMock.address().port}/video.mp4`,
+          expires_at: Date.now() + 600000,
+        },
+      });
+    }
     if (req.url.endsWith('/video/detail')) {
       kaloCalls.push({ type: 'detail', body, at: Date.now() });
       return reply(200, {
@@ -215,8 +226,11 @@ const kaloPort = kaloMock.address().port;
 console.log(`假 Kalodata 127.0.0.1:${kaloPort}\n`);
 
 /* ---------------- 1.6 假的视频解析接口 + 视频文件 ---------------- */
-const DL_BYTES = Buffer.alloc(120000);
-for (let i = 0; i < DL_BYTES.length; i++) DL_BYTES[i] = i % 251;
+const dlSample = path.join(tmp, 'dl-sample.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24',
+  '-t', '1.5', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', dlSample]);
+const DL_BYTES = fs.readFileSync(dlSample);
 const dlMock = http.createServer((req, res) => {
   if (req.url === '/__probe') { res.writeHead(200); return res.end('ok'); }
   if (req.url.startsWith('/resolve')) {
@@ -907,8 +921,10 @@ ok(kdTest.status === 200 && kdTest.data.ok === true, '测试连接成功');
 
 /* ---- 下载 / 转存 ---- */
 const kdNow = await call('/settings/kalodata', { uid });
-ok(kdNow.data.download?.ready === true, '配置解析接口后下载通道就绪');
+ok(kdNow.data.download?.ready === true && kdNow.data.download?.kalodata === true,
+  '有 Kalodata Key 即下载通道就绪（默认走 Kalodata CDN）');
 const dlItem = kdSnap.categories[0].items[0];
+const dlItem2 = kdSnap.categories[0].items[1];
 const detailRes = await call('/rank/details', {
   method: 'POST', uid,
   body: { ids: [dlItem.video_id, 'not-in-cache'] },
@@ -921,7 +937,16 @@ const dlRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/download?t
 const dlBuf = Buffer.from(await dlRes.arrayBuffer());
 ok(dlRes.status === 200 && shaOf(dlBuf) === shaOf(DL_BYTES),
   '一键下载返回完整原片字节', `HTTP ${dlRes.status} ${dlBuf.length}`);
-ok(dlRes.headers.get('x-download-via') === 'resolver', '下载走配置的解析接口');
+ok(dlRes.headers.get('x-download-via') === 'kalodata', '下载默认走 Kalodata 视频 CDN');
+
+const playRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/play?t=${encodeURIComponent(mediaToken)}`);
+const playBuf = Buffer.from(await playRes.arrayBuffer());
+ok(playRes.status === 200 && shaOf(playBuf) === shaOf(DL_BYTES), '在线播放返回完整原片');
+ok((playRes.headers.get('content-type') || '').includes('video/mp4'), '播放响应是 video/mp4');
+
+const coverRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/cover?t=${encodeURIComponent(mediaToken)}`);
+ok(coverRes.status === 200 && (coverRes.headers.get('content-type') || '').includes('image'),
+  '封面从视频首帧生成');
 
 const saveRes = await call(`/rank/videos/${dlItem.video_id}/save`, { method: 'POST', uid });
 ok(saveRes.status === 200 && saveRes.data.ok && saveRes.data.video?.space === 'library',
@@ -941,15 +966,21 @@ ok(!!kdBad?.categories[0]?.error, 'Key 无效时记录错误', kdBad?.categories
 ok(kdBad?.categories[0]?.items.length === 2, '刷新失败仍保留上一次成功数据');
 await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: KALO_KEY } });
 
-// 没有解析接口、也没有 yt-dlp 时，下载必须明确报 501，而不是假装成功
-await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_resolver_url: '' } });
-const noChannel = await call(`/rank/videos/${dlItem.video_id}/download`, { uid });
-ok(noChannel.status === 501, '没有下载通道时明确报 501', String(noChannel.status));
-const noPlay = await call(`/rank/videos/${dlItem.video_id}/play`, { uid });
-ok(noPlay.status === 501, '没有下载通道时在线播放明确报 501', String(noPlay.status));
+// Key / 解析接口 / yt-dlp 全都没有时，下载必须明确报 501，而不是假装成功
 await call('/settings/kalodata', {
   method: 'PUT', uid,
-  body: { kalodata_resolver_url: `http://127.0.0.1:${dlPort}/resolve?url={url}` },
+  body: { kalodata_api_key: '', kalodata_resolver_url: '' },
+});
+const noChannel = await call(`/rank/videos/${dlItem2.video_id}/download`, { uid });
+ok(noChannel.status === 501, '没有任何下载通道时明确报 501', String(noChannel.status));
+const noPlay = await call(`/rank/videos/${dlItem2.video_id}/play`, { uid });
+ok(noPlay.status === 501, '没有任何通道时在线播放明确报 501', String(noPlay.status));
+await call('/settings/kalodata', {
+  method: 'PUT', uid,
+  body: {
+    kalodata_api_key: KALO_KEY,
+    kalodata_resolver_url: `http://127.0.0.1:${dlPort}/resolve?url={url}`,
+  },
 });
 
 const appjsKd = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');

@@ -27,11 +27,13 @@ const mask = key => {
 
 const downloadState = cfg => {
   const ytdlp = !!tiktokdl.ytdlpBin();
+  const kalodata = !!cfg.apiKey;
   return {
+    kalodata,                       // 默认通道：Kalodata 视频 CDN，境内可直连
     resolver: !!cfg.resolverUrl,
     ytdlp,
     proxy: !!cfg.downloadProxy,
-    ready: !!cfg.resolverUrl || ytdlp,
+    ready: kalodata || !!cfg.resolverUrl || ytdlp,
   };
 };
 

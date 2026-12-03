@@ -14,6 +14,8 @@ const { spawn } = require('child_process');
 const { Readable } = require('stream');
 const config = require('../config');
 const settings = require('./settings');
+const media = require('./media');
+const kalodata = require('./kalodata');
 const { safeName } = require('./util');
 
 /** 由榜单条目拼出 TikTok 原视频页地址 */
@@ -157,26 +159,39 @@ async function downloadVideo(video) {
   fs.mkdirSync(tmpDir, { recursive: true });
   const dest = path.join(tmpDir, `tt-${String(video.video_id).replace(/\W/g, '')}-${Date.now()}.mp4`);
   const cfg = settings.getKalodata();
+  let lastErr = null;
 
-  // 1) 自建解析接口优先：返回的直链通常也是自建的，NAS 能直连
-  if (cfg.resolverUrl) {
-    const src = await resolveViaApi(url);
-    await fetchToFile(src.play, dest);
-    return { file: dest, via: 'resolver' };
+  // 1) Kalodata 官方 CDN：境内可直连，配了 Key 就能用，无需梯子/解析接口
+  if (cfg.apiKey) {
+    try {
+      const src = await kalodata.videoUrl(video.video_id);
+      await fetchToFile(src.url, dest);
+      return { file: dest, via: 'kalodata' };
+    } catch (e) { lastErr = e; }
   }
 
-  // 2) yt-dlp（有代理配置时才有意义）
+  // 2) 自建解析接口（兜底）：返回的直链通常也是自建的，NAS 能直连
+  if (cfg.resolverUrl) {
+    try {
+      const src = await resolveViaApi(url);
+      await fetchToFile(src.play, dest);
+      return { file: dest, via: 'resolver' };
+    } catch (e) { lastErr = e; }
+  }
+
+  // 3) yt-dlp（有代理配置时才有意义）
   const bin = ytdlpBin();
   if (bin) {
-    await runYtdlp(bin, url, dest, cfg.downloadProxy);
-    if (!fs.existsSync(dest) || !fs.statSync(dest).size) {
-      throw Object.assign(new Error('yt-dlp 没有产出文件'), { status: 502 });
-    }
-    return { file: dest, via: 'yt-dlp' };
+    try {
+      await runYtdlp(bin, url, dest, cfg.downloadProxy);
+      if (!fs.existsSync(dest) || !fs.statSync(dest).size) throw new Error('yt-dlp 没有产出文件');
+      return { file: dest, via: 'yt-dlp' };
+    } catch (e) { lastErr = e; }
   }
 
+  if (lastErr) throw lastErr;
   throw Object.assign(new Error(
-    '没有可用的下载通道：NAS 直连 TikTok 不通。请在「系统设置 → TikTok 视频榜单」里配置「视频解析接口」，或给镜像安装 yt-dlp 并填写下载代理。',
+    '没有可用的下载通道：请先在「系统设置 → TikTok 视频榜单」填 Kalodata API Key（默认走 Kalodata 视频 CDN），或配置解析接口 / yt-dlp。',
   ), { status: 501 });
 }
 
@@ -202,23 +217,44 @@ async function ensureCachedVideo(video, ttlMs = 2 * 3600 * 1000) {
   return file;
 }
 
-/** 封面缓存：解析接口若返回 cover / origin_cover，就落到本地，避免每次回源 */
+/** 封面生成限流：下载 + ffmpeg 抽帧比较重，同时最多跑 2 个 */
+let coverRunning = 0;
+const coverQueue = [];
+function withCoverSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = async () => {
+      coverRunning++;
+      try { resolve(await fn()); }
+      catch (e) { reject(e); }
+      finally {
+        coverRunning--;
+        const next = coverQueue.shift();
+        if (next) next();
+      }
+    };
+    if (coverRunning < 2) run();
+    else coverQueue.push(run);
+  });
+}
+
+/**
+ * 封面：用视频首帧生成（下载缓存片 → ffmpeg 抽帧），24 小时复用。
+ * 这样只要 Kalodata Key 能用，封面就不依赖 TikTok 或解析接口。
+ */
 async function ensureCover(video, ttlMs = 24 * 3600 * 1000) {
-  const file = path.join(coverCacheDir, `${safeId(video.video_id)}.jpg`);
-  try {
-    const st = fs.statSync(file);
-    if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
-  } catch { /* 未缓存 */ }
-  if (!settings.getKalodata().resolverUrl) {
-    throw Object.assign(new Error('封面需要配置视频解析接口（或已在解析结果里返回 cover）'), { status: 404 });
-  }
-  const src = await resolveViaApi(pageUrl(video));
-  if (!src.cover) {
-    throw Object.assign(new Error('解析接口没有返回封面地址（cover / origin_cover）'), { status: 404 });
-  }
-  fs.mkdirSync(coverCacheDir, { recursive: true });
-  await fetchToFile(src.cover, file, 25000);
-  return file;
+  return withCoverSlot(async () => {
+    const file = path.join(coverCacheDir, `${safeId(video.video_id)}.jpg`);
+    try {
+      const st = fs.statSync(file);
+      if (st.size && Date.now() - st.mtimeMs < ttlMs) return file;
+    } catch { /* 未缓存 */ }
+
+    const videoFile = await ensureCachedVideo(video);
+    fs.mkdirSync(coverCacheDir, { recursive: true });
+    const ok = await media.thumbnail(videoFile, file, 0);
+    if (!ok) throw Object.assign(new Error('封面抽帧失败'), { status: 404 });
+    return file;
+  });
 }
 
 function cleanup(file) {

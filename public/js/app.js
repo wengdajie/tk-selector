@@ -1912,7 +1912,9 @@ function renderKalodataPanel(d) {
   const dl = d.download || {};
   const dlChip = el('span', { class: 'pill ' + (dl.ready ? 'done' : 'high') },
     dl.ready
-      ? (dl.resolver ? '下载通道：解析接口' : '下载通道：yt-dlp' + (dl.proxy ? ' + 代理' : ''))
+      ? (dl.kalodata ? '下载通道：Kalodata 直连'
+        : dl.resolver ? '下载通道：解析接口'
+        : '下载通道：yt-dlp' + (dl.proxy ? ' + 代理' : ''))
       : '下载通道：未配置');
 
   const flash = (node, cls, text) => {
@@ -2048,7 +2050,7 @@ function renderKalodataPanel(d) {
       el('label', {}, '视频下载通道（解析接口）', srcDot('kalodata_resolver_url')),
       resolverUrl,
       el('p', { class: 'sethint' },
-        'NAS 直连 TikTok 通常超时。填一个自建解析服务，{url} 会被替换成编码后的原视频链接；返回 JSON 里 data.play / data.url / play / url 任一字段即可。不填则尝试用镜像里的 yt-dlp。'),
+        '默认走 Kalodata 视频 CDN（有 API Key 即可，境内可直连），这里只在兜底时使用：填一个自建解析服务，{url} 会替换成编码后的原视频链接；返回 JSON 里 data.play / data.url / play / url 任一字段即可。'),
     ),
     el('div', { class: 'field-row' },
       el('div', { class: 'field' },
