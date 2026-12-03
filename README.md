@@ -329,11 +329,17 @@ AI 接入走 OpenAI 兼容协议，默认指向 [grsai.com](https://grsai.com/) 
 
 ### TikTok 视频榜单（Kalodata）
 
-首页（工作仪表盘）KPI 下方新增「TikTok 视频榜单」，默认看 **过去 15 天**、按成交金额降序的 TikTok Shop 热销视频，类目分「保护壳 / 屏幕保护膜 / 皮肤」三个 tab，每个 tab 取 Top 10：
+左侧工作区新增独立入口「**TikTok 榜单**」（手机端在底部导航「榜单」），默认看 **过去 15 天**、按成交金额降序的 TikTok Shop 热销视频，类目分「保护壳 / 屏幕保护膜 / 皮肤」三个 tab，每个 tab 取 Top 10：
 
-- **展示字段**：排名、视频标题、达人、成交金额、播放、点赞、成交增长率、发布时间、是否广告；点一行用系统浏览器打开 TikTok 原视频
+- **展示字段**：排名、视频标题、达人、成交金额、播放、点赞、成交增长率、发布时间、是否广告；点标题用系统浏览器打开 TikTok 原视频
+- **一键下载**：每行「下载」按钮，服务端取流后直接回传 mp4 原片
+- **转存素材库**：每行「存素材库」按钮，自动下载并入库到「素材库」（`source=rank`，按内容指纹去重，重复转存会跳过）
+- **下载出口（重要）**：NAS 通常在境内，**直连 www.tiktok.com 会超时**。因此下载/转存需要一条出口，二选一：
+  - 在设置里填**「视频解析接口」**：`http://your-resolver/resolve?url={url}`，`{url}` 会被替换成编码后的原视频链接，返回 JSON 的 `data.play` / `data.url` / `play` / `url` 任一字段即可；接口若需鉴权，另填 Key（同时以 `X-API-Key` 与 `Bearer` 发送）
+  - 镜像内安装 **yt-dlp** 并填「yt-dlp 下载代理」（如 `http://192.168.1.10:7890`）
+  - 两者都没有时，按钮会明确报「没有可用的下载通道」，不会假装成功
 - **数据源**：Kalodata OpenAPI `POST /openapi/v1/tiktok/video/rank`，请求头 `secret-key`；类目用 `category_ids`，日期用 `yyyy-MM-dd~yyyy-MM-dd`（跨度 ≤ 30 天）
-- **配置入口**：管理员「系统 → 系统设置 → TikTok 视频榜单」：API Key（打码回显）、市场 `region`、币种、返回语言、统计天数（1-30）、刷新间隔（15 分钟起）、类目列表
+- **配置入口**：管理员「系统 → 系统设置 → TikTok 视频榜单」：API Key（打码回显）、市场 `region`、币种、返回语言、统计天数（1-30）、刷新间隔（15 分钟起）、类目列表、视频解析接口 / 解析 Key / yt-dlp 代理
 - **类目自动识别**：点「🪄 自动识别类目」会拉取 Kalodata「手机与数码（601739）」下的二/三级类目，按名称匹配「保护壳 / 屏幕保护膜 / 皮肤」并回填 ID；匹配不准可以直接改，输入框会列出候选类目
 - **定时刷新**：后台按间隔**串行**拉取（3 个类目 ≈ 3 次请求，避开 10 请求/10 秒限流），结果写入 `rank_cache` 表；首页只读缓存，打开页面不会消耗 API 额度
 - **失败不丢数据**：某个类目刷新失败时保留上一次成功数据，只在榜单底部和设置页提示错误；Key 失效会明确提示「API Key 无效或没有该接口权限」
@@ -443,6 +449,10 @@ data/
 | `KALODATA_CURRENCY` | USD | 成交金额币种 |
 | `KALODATA_DAYS` | 15 | 统计窗口（过去 N 天，最多 30） |
 | `KALODATA_REFRESH_MINUTES` | 60 | 定时刷新间隔（分钟，最短 15） |
+| `KALODATA_RESOLVER_URL` | 空 | 视频解析接口（含 `{url}` 占位符），用于下载/转存 |
+| `KALODATA_RESOLVER_KEY` | 空 | 解析接口鉴权 Key（可选） |
+| `KALODATA_DOWNLOAD_PROXY` | 空 | yt-dlp 下载代理，如 `http://192.168.1.10:7890` |
+| `YTDLP_PATH` | 空 | yt-dlp 路径，不填自动探测 `/usr/local/bin/yt-dlp` |
 | `NOTIFY_ENABLED` | 1                          | 群通知总开关（出厂默认；管理员可在「系统设置」里改，界面值优先）                |
 | `NOTIFY_TYPE`    | wecom                      | 机器人类型：`wecom` / `feishu` / `dingtalk`           |
 | `NOTIFY_URL`     | 空                          | 群机器人 Webhook 地址（建议直接在「系统设置」界面里填）                |

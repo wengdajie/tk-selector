@@ -87,6 +87,9 @@ function getKalodata() {
       name: String(c?.name || '').slice(0, 20),
       id: String(c?.id || '').replace(/\D/g, '').slice(0, 24),
     })).filter(c => c.name),
+    resolverUrl: ((raw('kalodata_resolver_url') ?? config.kalodata.resolverUrl) || '').trim(),
+    resolverKey: raw('kalodata_resolver_key') ?? config.kalodata.resolverKey,
+    downloadProxy: ((raw('kalodata_download_proxy') ?? config.kalodata.downloadProxy) || '').trim(),
   };
 }
 
@@ -100,6 +103,9 @@ function kalodataOverlay() {
     kalodata_days: raw('kalodata_days'),
     kalodata_refresh_minutes: raw('kalodata_refresh_minutes'),
     kalodata_categories: raw('kalodata_categories'),
+    kalodata_resolver_url: raw('kalodata_resolver_url'),
+    kalodata_resolver_key: raw('kalodata_resolver_key'),
+    kalodata_download_proxy: raw('kalodata_download_proxy'),
   };
 }
 

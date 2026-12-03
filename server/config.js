@@ -61,6 +61,11 @@ module.exports = {
       { name: '屏幕保护膜', id: '' },
       { name: '皮肤', id: '' },
     ],
+    // 视频下载通道：NAS 直连 TikTok 通常不通，需要自建解析接口或给 yt-dlp 配代理
+    resolverUrl: process.env.KALODATA_RESOLVER_URL || '',   // 例：http://192.168.1.10:9000/resolve?url={url}
+    resolverKey: process.env.KALODATA_RESOLVER_KEY || '',
+    downloadProxy: process.env.KALODATA_DOWNLOAD_PROXY || '', // 例：http://192.168.1.10:7890（yt-dlp --proxy）
+    ytdlpPath: process.env.YTDLP_PATH || '',                    // 不填则自动探测 /usr/local/bin/yt-dlp
   },
 
   // ---- 群通知（企业微信 / 飞书 / 钉钉 群机器人 webhook）----

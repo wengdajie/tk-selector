@@ -196,6 +196,19 @@ function getSnapshot() {
   };
 }
 
+/** 从缓存里按 video_id 找一条视频（下载/转存用；标题等元数据以缓存为准，不信任前端） */
+function findCachedVideo(videoId) {
+  const id = String(videoId || '');
+  if (!id) return null;
+  for (const row of db.prepare('SELECT payload FROM rank_cache').all()) {
+    try {
+      const hit = (JSON.parse(row.payload).items || []).find(it => String(it.video_id) === id);
+      if (hit) return hit;
+    } catch { /* 坏行跳过 */ }
+  }
+  return null;
+}
+
 /** 连通性测试：不依赖类目 ID，先确认 Key 能用 */
 async function testConnection() {
   const cfg = settings.getKalodata();
@@ -310,6 +323,6 @@ function startScheduler() {
 
 module.exports = {
   REGIONS, CURRENCIES, PHONE_PARENT_ID,
-  dateRange, rankVideos, refreshAll, getSnapshot, testConnection, resolveCategories,
+  dateRange, rankVideos, refreshAll, getSnapshot, testConnection, resolveCategories, findCachedVideo,
   startScheduler, state,
 };

@@ -199,6 +199,25 @@ await listenSafe(kaloMock);
 const kaloPort = kaloMock.address().port;
 console.log(`假 Kalodata 127.0.0.1:${kaloPort}\n`);
 
+/* ---------------- 1.6 假的视频解析接口 + 视频文件 ---------------- */
+const DL_BYTES = Buffer.alloc(120000);
+for (let i = 0; i < DL_BYTES.length; i++) DL_BYTES[i] = i % 251;
+const dlMock = http.createServer((req, res) => {
+  if (req.url === '/__probe') { res.writeHead(200); return res.end('ok'); }
+  if (req.url.startsWith('/resolve')) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ data: { play: `http://127.0.0.1:${dlMock.address().port}/video.mp4` } }));
+  }
+  if (req.url.startsWith('/video.mp4')) {
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': DL_BYTES.length });
+    return res.end(DL_BYTES);
+  }
+  res.writeHead(404); res.end('');
+});
+await listenSafe(dlMock);
+const dlPort = dlMock.address().port;
+console.log(`假解析接口 127.0.0.1:${dlPort}\n`);
+
 /* ---------------- 2. 素材 + 服务 ---------------- */
 const sample = path.join(tmp, 'sample.mp4');
 execFileSync('ffmpeg', [
@@ -225,7 +244,9 @@ const env = {
   KALODATA_BASE_URL: `http://127.0.0.1:${kaloPort}`,
   KALODATA_API_KEY: '',
   KALODATA_DAYS: '15',
-  KALODATA_REFRESH_MINUTES: '60',   // v1.9.0 默认放宽到 5 分钟（慢模型拆解不再 120s 超时）
+  KALODATA_REFRESH_MINUTES: '60',
+  KALODATA_RESOLVER_URL: `http://127.0.0.1:${dlPort}/resolve?url={url}`,
+  KALODATA_DOWNLOAD_PROXY: '',   // v1.9.0 默认放宽到 5 分钟（慢模型拆解不再 120s 超时）
 };
 fs.mkdirSync(path.join(tmp, 'data'), { recursive: true });
 fs.mkdirSync(path.join(tmp, 'watch'), { recursive: true });
@@ -242,7 +263,7 @@ const spawnServer = () => {
   return s;
 };
 const stop = () => { try { srv?.kill(); } catch { /* ignore */ } mock.close(); extraClosers.forEach(fn => { try { fn(); } catch { /* ignore */ } }); };
-const extraClosers = [() => kaloMock.close()];   // 通知 webhook 收集器、假 Kalodata 等，结束时一并关掉
+const extraClosers = [() => kaloMock.close(), () => dlMock.close()];   // 通知 webhook 收集器、假 Kalodata / 解析接口，结束时一并关掉
 
 const waitReady = async (cycles = 80) => {
   for (let i = 0; i < cycles; i++) {
@@ -868,6 +889,22 @@ ok(kdResolve.data.matches?.find(m => m.name === '皮肤')?.id === '600003', '识
 const kdTest = await call('/settings/kalodata/test', { method: 'POST', uid });
 ok(kdTest.status === 200 && kdTest.data.ok === true, '测试连接成功');
 
+/* ---- 下载 / 转存 ---- */
+const kdNow = await call('/settings/kalodata', { uid });
+ok(kdNow.data.download?.ready === true, '配置解析接口后下载通道就绪');
+const dlItem = kdSnap.categories[0].items[0];
+const shaOf = b => crypto.createHash('sha256').update(b).digest('hex');
+const dlRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/download?t=${encodeURIComponent(mediaToken)}`);
+const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+ok(dlRes.status === 200 && shaOf(dlBuf) === shaOf(DL_BYTES),
+  '一键下载返回完整原片字节', `HTTP ${dlRes.status} ${dlBuf.length}`);
+ok(dlRes.headers.get('x-download-via') === 'resolver', '下载走配置的解析接口');
+
+const saveRes = await call(`/rank/videos/${dlItem.video_id}/save`, { method: 'POST', uid });
+ok(saveRes.status === 200 && saveRes.data.ok && saveRes.data.video?.space === 'library',
+  '转存到素材库成功', JSON.stringify(saveRes.data).slice(0, 120));
+ok(saveRes.data.video?.source === 'rank', '转存来源标记为 rank');
+
 // 错误 Key：刷新失败，但必须保留上一次成功数据
 await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: 'bad-key' } });
 let kdBad = null;
@@ -881,9 +918,22 @@ ok(!!kdBad?.categories[0]?.error, 'Key 无效时记录错误', kdBad?.categories
 ok(kdBad?.categories[0]?.items.length === 2, '刷新失败仍保留上一次成功数据');
 await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: KALO_KEY } });
 
+// 没有解析接口、也没有 yt-dlp 时，下载必须明确报 501，而不是假装成功
+await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_resolver_url: '' } });
+const noChannel = await call(`/rank/videos/${dlItem.video_id}/download`, { uid });
+ok(noChannel.status === 501, '没有下载通道时明确报 501', String(noChannel.status));
+await call('/settings/kalodata', {
+  method: 'PUT', uid,
+  body: { kalodata_resolver_url: `http://127.0.0.1:${dlPort}/resolve?url={url}` },
+});
+
 const appjsKd = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');
-ok(appjsKd.includes('/rank/videos') && appjsKd.includes('rankPanel') && appjsKd.includes('renderKalodataPanel'),
-  '首页榜单与设置页 Kalodata 面板已接入');
+const htmlKd = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
+ok(appjsKd.includes('loadRank') && appjsKd.includes('renderRankView')
+  && appjsKd.includes('downloadRankVideo') && appjsKd.includes('saveRankVideo'),
+  '榜单独立视图 + 下载/转存入口已接入');
+ok(htmlKd.includes('data-view="rank"'), '左侧导航与手机底栏有 TikTok 榜单入口');
+ok(!appjsKd.includes('dashSection(\'TikTok 视频榜单\''), '首页不再展示榜单（已改为独立入口）');
 const cssKd = fs.readFileSync(path.join(root, 'public', 'css', 'app.css'), 'utf8');
 ok(appjsKd.includes("' kt-top'") && cssKd.includes('.kt-no.kt-top'),
   '前三名徽标用专属类名，避免撞上全局 .top 顶部栏（否则标题会被玻璃层盖住）');

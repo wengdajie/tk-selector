@@ -11,6 +11,9 @@
 const express = require('express');
 const settings = require('../lib/settings');
 const kalodata = require('../lib/kalodata');
+const tiktokdl = require('../lib/tiktokdl');
+const { ingest } = require('../lib/store');
+const { ymd } = require('../lib/util');
 const { requireUser, requireAdmin } = require('../middleware');
 
 const r = express.Router();
@@ -22,15 +25,28 @@ const mask = key => {
   return `${k.slice(0, 3)}••••${k.slice(-4)}`;
 };
 
-const keyOf = cfg => ({
-  ...cfg,
-  apiKey: undefined,
-  apiKeyMasked: mask(cfg.apiKey),
-  canEdit: false,
-  sources: Object.fromEntries(
-    Object.entries(settings.kalodataOverlay()).map(([k, v]) => [k, v === null ? 'env' : 'db'])
-  ),
-});
+const keyOf = cfg => {
+  const { apiKey, resolverKey, ...rest } = cfg;
+  const ytdlp = !!tiktokdl.ytdlpBin();
+  return {
+    ...rest,
+    apiKey: undefined,
+    apiKeyMasked: mask(apiKey),
+    resolverKey: undefined,
+    resolverKeyMasked: mask(resolverKey),
+    hasResolverKey: !!resolverKey,
+    download: {
+      resolver: !!cfg.resolverUrl,
+      ytdlp,
+      proxy: !!cfg.downloadProxy,
+      ready: !!cfg.resolverUrl || ytdlp,
+    },
+    canEdit: false,
+    sources: Object.fromEntries(
+      Object.entries(settings.kalodataOverlay()).map(([k, v]) => [k, v === null ? 'env' : 'db'])
+    ),
+  };
+};
 
 /** 首页榜单：只读缓存；没配置或没缓存时给出明确状态，不阻塞页面 */
 r.get('/rank/videos', requireUser, async (req, res) => {
@@ -121,6 +137,21 @@ r.put('/settings/kalodata', requireUser, requireAdmin, (req, res) => {
     else if (!cats.length) errors.push('类目：至少保留一个');
     else toSave.kalodata_categories = JSON.stringify(cats);
   }
+  if ('kalodata_resolver_url' in body) {
+    const v = String(body.kalodata_resolver_url ?? '').trim();
+    if (v && (!/^https?:\/\/.+/.test(v) || v.length > 300)) errors.push('解析接口：要以 http(s):// 开头，且不超过 300 字符');
+    else toSave.kalodata_resolver_url = v;
+  }
+  if ('kalodata_resolver_key' in body) {
+    const v = String(body.kalodata_resolver_key ?? '').trim();
+    if (v.length > 200) errors.push('解析接口 Key：太长了');
+    else toSave.kalodata_resolver_key = v;
+  }
+  if ('kalodata_download_proxy' in body) {
+    const v = String(body.kalodata_download_proxy ?? '').trim();
+    if (v && (!/^https?:\/\/.+/.test(v) || v.length > 200)) errors.push('下载代理：格式如 http://192.168.1.10:7890');
+    else toSave.kalodata_download_proxy = v;
+  }
 
   if (errors.length) return res.status(400).json({ error: errors.join('；') });
   if (!Object.keys(toSave).length) return res.status(400).json({ error: '没有要保存的项' });
@@ -161,6 +192,54 @@ r.post('/rank/categories/resolve', requireUser, requireAdmin, async (req, res) =
     res.json(await kalodata.resolveCategories());
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message || '识别失败' });
+  }
+});
+
+/* ---------------- 视频下载 / 转存素材库 ---------------- */
+
+/** 一键下载：服务端取流后以附件形式回给浏览器（GET 便于 <a download> 与令牌鉴权） */
+r.get('/rank/videos/:videoId/download', requireUser, async (req, res) => {
+  const v = kalodata.findCachedVideo(req.params.videoId);
+  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频，请先刷新榜单' });
+  let file = '';
+  try {
+    const out = await tiktokdl.downloadVideo(v);
+    file = out.file;
+    res.setHeader('X-Download-Via', out.via);
+    res.download(file, tiktokdl.fileNameOf(v), err => {
+      tiktokdl.cleanup(file);
+      if (err) console.warn('[rank] 下载中断:', err.message);
+    });
+  } catch (e) {
+    if (file) tiktokdl.cleanup(file);
+    if (res.headersSent) return res.destroy();
+    res.status(e.status || 502).json({ error: e.message });
+  }
+});
+
+/** 转存素材库：下载后直接入库（space=library，source=rank） */
+r.post('/rank/videos/:videoId/save', requireUser, async (req, res) => {
+  const v = kalodata.findCachedVideo(req.params.videoId);
+  if (!v) return res.status(404).json({ error: '榜单里找不到这条视频，请先刷新榜单' });
+  let file = '';
+  try {
+    const out = await tiktokdl.downloadVideo(v);
+    file = out.file;
+    const { video, duplicate } = await ingest({
+      srcPath: file,
+      origName: tiktokdl.fileNameOf(v),
+      space: 'library',
+      shootDate: ymd(),
+      uploaderId: req.user.id,
+      source: 'rank',
+      removeSource: true,
+      title: String(v.video_title || '').slice(0, 120) || null,
+    });
+    file = '';   // ingest 已把临时文件移走/删除
+    res.json({ ok: true, duplicate, video });
+  } catch (e) {
+    if (file) tiktokdl.cleanup(file);
+    res.status(e.status || 500).json({ error: e.message });
   }
 });
 
