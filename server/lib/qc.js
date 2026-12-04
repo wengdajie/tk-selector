@@ -6,6 +6,7 @@
 const fs = require('fs');
 const { execFile } = require('child_process');
 const config = require('../config');
+const ffspawn = require('./ffspawn');
 
 /**
  * 跑 ffmpeg 并「无论成败」都拿到 stderr —— 黑帧/冻结/响度/黑边全部来自 stderr。
@@ -13,7 +14,8 @@ const config = require('../config');
  */
 function runCapture(args, timeout) {
   return new Promise(resolve => {
-    execFile(config.ffmpegPath, args, {
+    const { file, args: ffArgs } = ffspawn.ffmpegCmd(args);
+    execFile(file, ffArgs, {
       timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
     }, (err, stdout, stderr) => {
       resolve({ err, stdout: stdout || '', stderr: stderr || '' });

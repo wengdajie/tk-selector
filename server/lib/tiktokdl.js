@@ -216,7 +216,8 @@ async function ensureCachedVideo(video, { region, ttlMs = 2 * 3600 * 1000 } = {}
   return file;
 }
 
-/** 封面生成限流：下载 + ffmpeg 抽帧比较重，同时最多跑 2 个 */
+/** 封面生成限流：下载 + ffmpeg 抽帧比较重；低配 NAS 可用 COVER_CONCURRENCY=1 压到串行 */
+const COVER_CONCURRENCY = Math.max(1, Math.min(4, Number(process.env.COVER_CONCURRENCY) || 2));
 let coverRunning = 0;
 const coverQueue = [];
 function withCoverSlot(fn) {
@@ -231,7 +232,7 @@ function withCoverSlot(fn) {
         if (next) next();
       }
     };
-    if (coverRunning < 2) run();
+    if (coverRunning < COVER_CONCURRENCY) run();
     else coverQueue.push(run);
   });
 }
@@ -261,6 +262,49 @@ function cleanup(file) {
   try { fs.unlinkSync(file); } catch { /* ignore */ }
 }
 
+/**
+ * 缓存清理：过期 + 超量的缓存片/封面都会被删，磁盘不再只涨不消。
+ * 播放缓存 TTL 2 小时、封面 7 天；目录大小分别超过 VIDEO_CACHE_MAX_MB /
+ * COVER_CACHE_MAX_MB（默认 512/256）时按最旧优先删除。
+ */
+function sweepCaches() {
+  const deleted = { video: 0, cover: 0 };
+  const sweepDir = (dir, ttlMs, maxBytes, key) => {
+    let files = [];
+    try {
+      files = fs.readdirSync(dir)
+        .map(name => {
+          const p = path.join(dir, name);
+          try {
+            const st = fs.statSync(p);
+            return st.isFile() ? { p, size: st.size, mtime: st.mtimeMs } : null;
+          } catch { return null; }
+        })
+        .filter(Boolean);
+    } catch { return; }
+    const now = Date.now();
+    let kept = [];
+    for (const f of files) {
+      if (now - f.mtime > ttlMs) { cleanup(f.p); deleted[key]++; }
+      else kept.push(f);
+    }
+    let total = kept.reduce((a, f) => a + f.size, 0);
+    kept.sort((a, b) => a.mtime - b.mtime);   // 最旧优先
+    for (const f of kept) {
+      if (total <= maxBytes) break;
+      cleanup(f.p);
+      total -= f.size;
+      deleted[key]++;
+    }
+  };
+  sweepDir(videoCacheDir, 2 * 3600 * 1000, 512 * 1024 * 1024, 'video');
+  sweepDir(coverCacheDir, 7 * 24 * 3600 * 1000, 256 * 1024 * 1024, 'cover');
+  if (deleted.video || deleted.cover) {
+    console.log(`[cache] 清理缓存：播放片 ${deleted.video} 个 / 封面 ${deleted.cover} 个`);
+  }
+  return deleted;
+}
+
 /** 下载后存素材库时用的文件名 */
 function fileNameOf(video) {
   const base = safeName(String(video?.video_title || video?.video_id || 'tiktok')).replace(/\.+$/, '');
@@ -269,5 +313,5 @@ function fileNameOf(video) {
 
 module.exports = {
   pageUrl, downloadVideo, cleanup, resolveViaApi, ytdlpBin, fileNameOf,
-  ensureCachedVideo, ensureCover,
+  ensureCachedVideo, ensureCover, sweepCaches,
 };

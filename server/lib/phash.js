@@ -8,14 +8,14 @@
 const { execFile } = require('child_process');
 const fs = require('fs');
 const config = require('../config');
+const ffspawn = require('./ffspawn');
 
 const W = 9;
 const H = 8;
 
 function grabFrame(file, atSec, timeout = 30_000) {
   return new Promise((resolve, reject) => {
-    execFile(
-      config.ffmpegPath,
+    const { file: bin, args } = ffspawn.ffmpegCmd(
       [
         '-hide_banner', '-loglevel', 'error', '-nostdin',
         '-ss', String(Math.max(0, atSec).toFixed(2)),
@@ -25,6 +25,11 @@ function grabFrame(file, atSec, timeout = 30_000) {
         '-f', 'rawvideo', '-pix_fmt', 'gray',
         'pipe:1',
       ],
+      { withThreads: false },
+    );
+    execFile(
+      bin,
+      args,
       { encoding: 'buffer', timeout, maxBuffer: 1024 * 1024, windowsHide: true },
       (err, stdout) => {
         if (err) return reject(err);

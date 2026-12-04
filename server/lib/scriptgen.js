@@ -9,13 +9,14 @@ const db = require('../db');
 const config = require('../config');
 const settings = require('./settings');
 const ai = require('./ai');
+const ffspawn = require('./ffspawn');
 const { uuid } = require('./util');
 
 const FRAME_W = 720;
 
 function grabFrame(file, atSec, outAbs, timeout = 30_000) {
   return new Promise((resolve, reject) => {
-    execFile(config.ffmpegPath, [
+    const { file: bin, args } = ffspawn.ffmpegCmd([
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-ss', String(Math.max(0, atSec).toFixed(2)),
       '-i', file,
@@ -23,7 +24,8 @@ function grabFrame(file, atSec, outAbs, timeout = 30_000) {
       '-vf', `scale=${FRAME_W}:-2`,
       '-q:v', '3',
       outAbs,
-    ], { timeout, windowsHide: true }, err => (err ? reject(err) : resolve(outAbs)));
+    ], { withThreads: false });
+    execFile(bin, args, { timeout, windowsHide: true }, err => (err ? reject(err) : resolve(outAbs)));
   });
 }
 

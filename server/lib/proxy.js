@@ -23,6 +23,7 @@ const fs = require('fs');
 const { spawn, execFileSync } = require('child_process');
 const db = require('../db');
 const config = require('../config');
+const ffspawn = require('./ffspawn');
 
 const TIMEOUT_MS = Math.max(5000, Number(process.env.PROXY_TIMEOUT_MS) || 15 * 60 * 1000);
 const MAX_QUEUE = Math.max(1, Number(process.env.PROXY_MAX_QUEUE) || 30);
@@ -65,7 +66,7 @@ function videoFilter(v) {
 }
 
 const ffmpegArgs = (v, src, out) => [
-  '-hide_banner', '-loglevel', 'error', '-y',
+  '-hide_banner', '-loglevel', 'error', '-y', '-nostdin',
   '-i', src,
   '-map', '0:v:0', '-map', '0:a:0?',
   '-vf', videoFilter(v),
@@ -115,7 +116,9 @@ function runOne(id) {
     let settled = false;
     const done = r => { if (!settled) { settled = true; resolve(r); } };
 
-    const ff = spawn('ffmpeg', ffmpegArgs(v, src, tmpOut), { stdio: ['ignore', 'ignore', 'pipe'] });
+    // nice + 线程上限：转码是最重的负载，低配 NAS 上不能吃满整机
+    const ffCmd = ffspawn.ffmpegCmd(ffmpegArgs(v, src, tmpOut));
+    const ff = spawn(ffCmd.file, ffCmd.args, { stdio: ['ignore', 'ignore', 'pipe'] });
     // 硬超时：坏文件 / 超长文件不再永久占用串行队列
     const killer = setTimeout(() => {
       try { ff.kill('SIGKILL'); } catch { /* ignore */ }

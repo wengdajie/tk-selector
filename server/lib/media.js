@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const config = require('../config');
+const ffspawn = require('./ffspawn');
 
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.mpg', '.mpeg', '.flv', '.wmv', '.3gp', '.ts']);
 
@@ -57,7 +58,7 @@ async function probe(file) {
 async function thumbnail(file, outAbs, duration = 0) {
   const seek = duration > 3 ? Math.min(2, duration * 0.15) : 0;
   const args = [
-    '-y', '-hide_banner', '-loglevel', 'error',
+    '-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
     ...(seek > 0 ? ['-ss', String(seek.toFixed(2))] : []),
     '-i', file,
     '-frames:v', '1',
@@ -66,7 +67,8 @@ async function thumbnail(file, outAbs, duration = 0) {
     outAbs,
   ];
   try {
-    await run(config.ffmpegPath, args, 45_000);
+    const { file: bin, args: ffArgs } = ffspawn.ffmpegCmd(args, { withThreads: false });
+    await run(bin, ffArgs, 45_000);
     if (!fs.existsSync(outAbs) || fs.statSync(outAbs).size === 0) throw new Error('thumbnail empty');
     return outAbs;
   } catch (e) {

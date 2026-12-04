@@ -1632,6 +1632,27 @@ ok(cssAll.includes('.feed-root') && cssAll.includes('.feed-rail'), 'feed 样式�
 ok(appjs.includes("view === 'records'"), 'app.js 记录视图有非管理员守卫');
 ok(appjs.includes('openFeed(S.items') && appjs.includes('isMobileLike'), '手机端点卡片进竖滑模式');
 
+/* ---------------- v1.18.2 低配 NAS 资源优化 ---------------- */
+console.log('\n== v1.18.2 低配 NAS 资源优化 ==');
+const ffsrc = fs.readFileSync(path.join(root, 'server', 'lib', 'ffspawn.js'), 'utf8');
+ok(ffsrc.includes('FFMPEG_NICE') && ffsrc.includes('FFMPEG_THREADS'),
+  'ffspawn：nice 优先级与线程数统一由环境变量控制');
+ok(ffsrc.includes('os.cpus().length <= 4 ? 1 : 0'), '未设 FFMPEG_THREADS 时自适应：≤4 核默认单线程');
+for (const f of ['proxy.js', 'media.js', 'qc.js', 'phash.js', 'scriptgen.js']) {
+  const s = fs.readFileSync(path.join(root, 'server', 'lib', f), 'utf8');
+  ok(s.includes("require('./ffspawn')"), `${f} 的 ffmpeg 调用走 ffspawn（nice + 线程上限）`);
+}
+const ttdl = fs.readFileSync(path.join(root, 'server', 'lib', 'tiktokdl.js'), 'utf8');
+ok(ttdl.includes('COVER_CONCURRENCY'), '封面生成并发可用 COVER_CONCURRENCY 压低');
+ok(ttdl.includes('function sweepCaches'), 'rank 缓存有过期+超量清理（磁盘不再只涨不消）');
+const idxSrc = fs.readFileSync(path.join(root, 'server', 'index.js'), 'utf8');
+ok(idxSrc.includes('sweepCaches'), '启动流程挂了定期缓存清理');
+const composeSrc = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
+ok(composeSrc.includes('mem_limit: 768m') && composeSrc.includes('cpus: "1.5"'),
+  '容器有内存/CPU 上限（低配 NAS 不被吃满）');
+ok(composeSrc.includes('max-size: "10m"'), '容器日志自动轮转');
+ok(composeSrc.includes('--max-old-space-size=384'), 'Node 堆上限已配置');
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail) console.log('\n服务端日志片段：\n' + log.slice(-1500));
 console.log(`临时目录：${tmp}`);

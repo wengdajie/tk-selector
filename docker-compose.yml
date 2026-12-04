@@ -1,13 +1,26 @@
 services:
   tk-selector:
     build: .
-    image: tk-selector:1.18.1
+    image: tk-selector:1.18.2
     container_name: tk-selector
     restart: unless-stopped
     ports:
       - "8899:8080"
+    # ---- 低配 NAS 资源上限：内存 768MB / CPU 1.5 核，日志自动轮转 ----
+    # 群晖总内存小于 4GB 时建议保留；机器宽裕可调高或删掉这三行
+    mem_limit: 768m
+    cpus: "1.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       TZ: Asia/Shanghai
+      NODE_OPTIONS: --max-old-space-size=384   # Node 堆上限，防内存被缓存数据慢慢吃穿
+      FFMPEG_NICE: "10"                        # ffmpeg 子进程降优先级，DSM 界面不被卡
+      FFMPEG_THREADS: "1"                      # 转码单线程；双核 NAS 上留一核给系统
+      COVER_CONCURRENCY: "1"                   # 榜单封面生成串行，削峰下载+抽帧负载
       # 群晖：控制面板 → 用户 → 你的账号 → 查看 UID/GID（首个用户通常是 1026/100）
       PUID: "1026"
       PGID: "100"
