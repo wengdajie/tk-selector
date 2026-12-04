@@ -6,10 +6,9 @@ services:
     restart: unless-stopped
     ports:
       - "8899:8080"
-    # ---- 低配 NAS 资源上限：内存 768MB / CPU 1.5 核，日志自动轮转 ----
-    # 群晖总内存小于 4GB 时建议保留；机器宽裕可调高或删掉这三行
+    # ---- 低配 NAS 资源上限：内存 768MB / 日志轮转（机器宽裕可调高或删除）----
+    # 注：群晖内核不支持 docker 的 cpus 配额，CPU 管控由 FFMPEG_NICE + FFMPEG_THREADS 完成
     mem_limit: 768m
-    cpus: "1.5"
     logging:
       driver: json-file
       options:

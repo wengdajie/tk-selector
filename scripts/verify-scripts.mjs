@@ -1648,8 +1648,8 @@ ok(ttdl.includes('function sweepCaches'), 'rank 缓存有过期+超量清理（�
 const idxSrc = fs.readFileSync(path.join(root, 'server', 'index.js'), 'utf8');
 ok(idxSrc.includes('sweepCaches'), '启动流程挂了定期缓存清理');
 const composeSrc = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
-ok(composeSrc.includes('mem_limit: 768m') && composeSrc.includes('cpus: "1.5"'),
-  '容器有内存/CPU 上限（低配 NAS 不被吃满）');
+ok(composeSrc.includes('mem_limit: 768m') && !composeSrc.includes('cpus:'),
+  '容器有内存上限（群晖内核不支持 cpus 配额，CPU 靠 nice+线程数管住）');
 ok(composeSrc.includes('max-size: "10m"'), '容器日志自动轮转');
 ok(composeSrc.includes('--max-old-space-size=384'), 'Node 堆上限已配置');
 
