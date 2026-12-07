@@ -145,6 +145,9 @@ CREATE TABLE IF NOT EXISTS ai_video_jobs (
   cover_path   TEXT,
   credits      INTEGER,
   created_by   TEXT,
+  source_type  TEXT,                       -- script | video | manual
+  source_id    TEXT,                       -- 脚本 id / 素材 id
+  save_path    TEXT,                       -- NAS 可浏览目录里的副本路径（相对 dataDir）
   created_at   INTEGER NOT NULL,
   started_at   INTEGER,
   finished_at  INTEGER
@@ -184,6 +187,9 @@ const migrations = [
   // ---- v1.5.1：脚本补充动作 / 拍摄设定 / AI 复刻提示词 ----
   ['scripts', 'shot_setup', "ALTER TABLE scripts ADD COLUMN shot_setup TEXT NOT NULL DEFAULT ''"],
   ['scripts', 'replicate_prompt', "ALTER TABLE scripts ADD COLUMN replicate_prompt TEXT NOT NULL DEFAULT ''"],
+  ['ai_video_jobs', 'source_type', 'ALTER TABLE ai_video_jobs ADD COLUMN source_type TEXT'],
+  ['ai_video_jobs', 'source_id', 'ALTER TABLE ai_video_jobs ADD COLUMN source_id TEXT'],
+  ['ai_video_jobs', 'save_path', 'ALTER TABLE ai_video_jobs ADD COLUMN save_path TEXT'],
   // ---- v1.7：群通知（评论 @人员 → 群里真实艾特，需成员的外部账号标识）----
   ['users', 'notify_key', 'ALTER TABLE users ADD COLUMN notify_key TEXT'],
   // ---- v1.10.0：播放代理（HEVC 原片转 H.264 播放版）----

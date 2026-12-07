@@ -338,6 +338,13 @@ ok(fbuf.length > 3000, '关键帧是真实图片', fbuf.length + 'B');
 ok(fbuf[0] === 0xff && fbuf[1] === 0xd8, '关键帧是 JPEG（magic 0xFFD8）');
 
 ok(seen.length === 1, '模型只被调用一次', String(seen.length));
+
+// 脚本库 → AI 视频：预填（不扣费）
+const pfScript = await call('/aivideo/prefill', { method: 'POST', uid, body: { scriptId: sid } });
+ok(pfScript.status === 200 && String(pfScript.data.prompt || '').includes('9:16'),
+  '脚本库可一键预填到 AI 视频（用复刻提示词）', String(pfScript.data?.prompt || '').slice(0, 40));
+ok(!!pfScript.data.firstFrame?.name, '预填时自动从原素材抽出首帧');
+ok(pfScript.data.source?.type === 'script' && pfScript.data.source.id === sid, '预填结果带脚本来源标记');
 ok(seen[0]?.images === 4, '模型收到 4 张图', String(seen[0]?.images));
 ok(seen[0]?.hasPrompt === true, '模型收到文字提示词');
 ok(seen[0]?.model === 'mock-vision', '请求用了配置的模型');
@@ -840,12 +847,21 @@ const upBad = await fetch(`${BASE}/api/aivideo/upload?kind=video`, {
 });
 ok(upBad.status === 400, '类型不符的上传被拒', String(upBad.status));
 
+// 素材库 → AI 视频：预填（首帧 + 可选参考视频）；vid 在前面的删除用例里已删，另取一条现存素材
+const someVid = (await call('/videos?space=library&limit=1', { uid })).data.items?.[0]?.id;
+const pfVideo = await call('/aivideo/prefill', { method: 'POST', uid, body: { videoId: someVid, includeVideo: true } });
+ok(pfVideo.status === 200 && !!pfVideo.data.firstFrame?.name && pfVideo.data.source?.type === 'video',
+  '素材库可一键预填（首帧）');
+ok(Array.isArray(pfVideo.data.refVideos) && pfVideo.data.refVideos.length === 1,
+  '可选把原素材带成参考视频', JSON.stringify(pfVideo.data.refVideos));
+
 // 提交两条：验证单条队列（第二条排队）
 const aj1 = await call('/aivideo/jobs', {
   method: 'POST', uid,
   body: {
     model: 'wan-3.0', prompt: '竖屏咖啡广告，暖色晨光，无字幕',
     resolution: '480p', duration: 5, aspectRatio: '9:16', firstFrame: upJson.name,
+    sourceType: 'video', sourceId: someVid,
   },
 });
 ok(aj1.status === 200 && ['queued', 'running'].includes(aj1.data.job.status), '提交第一条任务');
@@ -872,6 +888,9 @@ for (let i = 0; i < 40; i++) {
 }
 ok(avJob?.status === 'succeeded', '任务生成成功', avJob?.status + ' ' + (avJob?.error || ''));
 ok(!!avJob?.videoId, '出片已入库（有 videoId 才能预览/去素材库）');
+ok(avJob?.sourceType === 'video' && avJob?.sourceId === someVid, '任务记录来源（来自素材库）');
+ok(String(avJob?.savePath || '').startsWith('exports/ai-video/'), '成片额外落一份到 NAS 可浏览目录', avJob?.savePath || '');
+ok(avJob?.savePath && fs.existsSync(path.join(tmp, 'data', avJob.savePath)), 'NAS 导出副本真实存在');
 const genCall = aivCalls.find(c => c.type === 'generate');
 ok(genCall && genCall.body.model === 'wan-3.0' && genCall.body.resolution === '480p'
   && genCall.body.duration === 5 && genCall.body.replyType === 'async',
@@ -897,6 +916,9 @@ ok(avHtml.includes('data-view="aivideo"'), '导航有 AI 视频入口');
 ok(avApp.includes('loadAiVideo') && avApp.includes('submitAiVideo') && avApp.includes('aivQueueBody'),
   'AI 视频视图（表单 / 队列 / 提交）已接入');
 ok(avCss.includes('.aiv-models') && avCss.includes('.aiv-bar'), 'AI 视频样式已就位');
+ok(avApp.includes("prefillAiFrom({ scriptId") && avApp.includes("prefillAiFrom({ videoId"),
+  '脚本库 / 素材库都有「送进 AI 视频」入口');
+ok(avApp.includes('savePathAbs') && avApp.includes('已存 NAS'), '成片展示 NAS 保存路径');
 ok(!avHtml.includes('data-view="rank"') && !avApp.includes('loadRank'),
   'Kalodata 榜单模块已彻底移除');
 

@@ -58,12 +58,12 @@ const Q = {
   nextQueued: db.prepare("SELECT * FROM ai_video_jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"),
   list: db.prepare('SELECT * FROM ai_video_jobs ORDER BY created_at DESC LIMIT ?'),
   insert: db.prepare(`
-    INSERT INTO ai_video_jobs (id, model, prompt, params, status, progress, created_by, created_at)
-    VALUES (@id, @model, @prompt, @params, 'queued', 0, @created_by, @created_at)
+    INSERT INTO ai_video_jobs (id, model, prompt, params, status, progress, created_by, source_type, source_id, created_at)
+    VALUES (@id, @model, @prompt, @params, 'queued', 0, @created_by, @source_type, @source_id, @created_at)
   `),
   setRemote: db.prepare("UPDATE ai_video_jobs SET remote_id = ?, status = 'running', started_at = ?, progress = ? WHERE id = ?"),
   setProgress: db.prepare('UPDATE ai_video_jobs SET progress = ?, status = ? WHERE id = ?'),
-  setDone: db.prepare(`UPDATE ai_video_jobs SET status = 'succeeded', progress = 100, result_path = ?, cover_path = ?, credits = ?, finished_at = ? WHERE id = ?`),
+  setDone: db.prepare(`UPDATE ai_video_jobs SET status = 'succeeded', progress = 100, result_path = ?, cover_path = ?, save_path = ?, credits = ?, finished_at = ? WHERE id = ?`),
   setFail: db.prepare('UPDATE ai_video_jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?'),
   setCanceled: db.prepare("UPDATE ai_video_jobs SET status = 'canceled', finished_at = ? WHERE id = ?"),
   queueCount: () => db.prepare("SELECT COUNT(*) c FROM ai_video_jobs WHERE status = 'queued'").get(),
@@ -84,6 +84,13 @@ const shape = row => ({
   videoId: resultVideoId(row),
   coverUrl: row.cover_path || null,
   credits: row.credits || null,
+  sourceType: row.source_type || null,
+  sourceId: row.source_id || null,
+  savePath: row.save_path || null,                       // 相对 dataDir（可浏览副本）
+  savePathAbs: row.save_path
+    ? path.join(settings.getAiVideo().nasDataPath || config.dataDir, row.save_path)
+    : null,
+  mediaPathAbs: row.result_path ? path.join(config.mediaDir, row.result_path) : null,
   createdBy: row.created_by,
   createdAt: row.created_at,
   startedAt: row.started_at,
@@ -221,7 +228,24 @@ async function finish(job, result) {
     uploaderId: job.created_by,
     title: `${MODELS[job.model]?.label || job.model} · ${String(job.prompt || '').slice(0, 40)}`,
   });
-  Q.setDone.run(video.file_path, video.thumb_path || null, result?.usage?.credits || null, Date.now(), job.id);
+  // 额外落一份到「可浏览」目录：NAS File Station 里能直接看到成片
+  let saveRel = null;
+  try {
+    const cfg = settings.getAiVideo();
+    const dir = cfg.saveDir;
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const label = `${job.model}-${stamp}-${String(job.id).slice(0, 8)}`;
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir, `${label}.mp4`);
+    const srcAbs = path.join(config.mediaDir, video.file_path);
+    await fs.promises.copyFile(srcAbs, dest);
+    saveRel = path.relative(config.dataDir, dest).split(path.sep).join('/');
+    console.log(`[aivideo] ${job.id} 已导出到 ${dest}`);
+  } catch (e) {
+    console.warn(`[aivideo] ${job.id} 导出副本失败（不影响入库）:`, e.message);
+  }
+
+  Q.setDone.run(video.file_path, video.thumb_path || null, saveRel, result?.usage?.credits || null, Date.now(), job.id);
   console.log(`[aivideo] ${job.id} 成片入库（${(size / 1024 / 1024).toFixed(1)}MB，video ${video.id}${duplicate ? '，去重命中' : ''}）`);
   return video;
 }
@@ -289,7 +313,7 @@ async function tick() {
 }
 
 /* ---------------- 对外 ---------------- */
-function enqueue({ model, prompt, params, createdBy }) {
+function enqueue({ model, prompt, params, createdBy, sourceType = 'manual', sourceId = null }) {
   const cfg = settings.getAiVideo();
   if (!cfg.enabled) throw Object.assign(new Error('AI 视频功能已在设置里关闭'), { status: 400 });
   if (!cfg.apiKey) throw Object.assign(new Error('还没有配置 grsai API Key（系统设置 → AI 视频）'), { status: 400 });
@@ -302,7 +326,9 @@ function enqueue({ model, prompt, params, createdBy }) {
   Q.insert.run({
     id, model, prompt: String(prompt).slice(0, 20000),
     params: JSON.stringify(params || {}),
-    created_by: createdBy, created_at: Date.now(),
+    created_by: createdBy,
+    source_type: sourceType, source_id: sourceId || null,
+    created_at: Date.now(),
   });
   setTimeout(() => tick().catch(() => {}), 50);
   return shape(Q.get.get(id));

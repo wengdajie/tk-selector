@@ -58,6 +58,8 @@ function getAiVideo() {
     defaultModel: raw('aivideo_model') || config.aiVideo.defaultModel,
     pollMs: config.aiVideo.pollMs,
     timeoutMs: config.aiVideo.timeoutMs,
+    saveDir: config.aiVideo.saveDir,
+    nasDataPath: config.aiVideo.nasDataPath,
   };
 }
 

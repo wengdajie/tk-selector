@@ -1,7 +1,7 @@
 services:
   tk-selector:
     build: .
-    image: tk-selector:1.19.0
+    image: tk-selector:1.19.1
     container_name: tk-selector
     restart: unless-stopped
     ports:
@@ -34,6 +34,8 @@ services:
       AIVIDEO_BASE_URL: https://grsai.dakka.com.cn
       AIVIDEO_API_KEY: ""        # 留空则复用 AI 脚本拆解的 Key
       AIVIDEO_MODEL: wan-3.0
+      # 界面里显示的 NAS 真实路径（容器 /data 对应的宿主机目录）；按实际部署改
+      NAS_DATA_PATH: /volume1/docker/tk/tk-selector/data
       # ---- AI 脚本拆解（出厂默认值；部署后管理员在「系统设置」界面里改，立即生效）----
       AI_ENABLED: "1"
       AI_BASE_URL: https://api.grsai.com/v1

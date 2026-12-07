@@ -986,6 +986,7 @@ const AIV_FORM = {
   lastFrame: null,
   refVideos: [],      // { name, url } 或 { name, link }
   refAudios: [],
+  source: null,       // { type:'script'|'video', id, title, label }
 };
 let aivPoll = null;
 
@@ -1124,9 +1125,8 @@ function aivFormBody(models, meta) {
   const prompt = el('textarea', {
     class: 'aiv-prompt', rows: 5,
     placeholder: '请输入视频内容、镜头、对白和声音等要求（越具体越可控）',
-    value: AIV_FORM.prompt,
     oninput: e => { AIV_FORM.prompt = e.target.value; },
-  });
+  }, AIV_FORM.prompt || '');
 
   const submit = el('button', {
     class: 'btn btn-primary', type: 'button',
@@ -1135,6 +1135,16 @@ function aivFormBody(models, meta) {
   }, configured ? '开始生成（排队）' : '先在设置里填 API Key');
 
   return el('div', { class: 'aiv-form' },
+    AIV_FORM.source
+      ? el('div', { class: 'aiv-src' },
+          el('span', { class: 'pill' }, AIV_FORM.source.label || '来源'),
+          el('b', {}, AIV_FORM.source.title || '（无标题）'),
+          el('button', {
+            class: 'aiv-x', type: 'button', title: '取消来源关联',
+            onclick: () => { AIV_FORM.source = null; renderAiVideoView(); },
+          }, '×'),
+        )
+      : null,
     modelChips,
     !configured ? el('p', { class: 'sethint' }, '管理员请在「系统设置 → AI 视频」里填 grsai API Key；与 AI 脚本拆解的 Key 相同即可复用。') : null,
     el('div', { class: 'aiv-frames' }, frameBox('firstFrame', '首帧'), frameBox('lastFrame', '尾帧')),
@@ -1196,6 +1206,9 @@ function aivQueueBody() {
         el('div', { class: 'aiv-job-top' },
           el('span', { class: 'pill ' + st.cls }, st.label),
           el('b', {}, `${j.modelLabel} · ${j.params?.resolution || ''} · ${j.params?.duration || ''}s`),
+          j.sourceType && j.sourceType !== 'manual'
+            ? el('span', { class: 'pill' }, j.sourceType === 'script' ? '来自脚本' : '来自素材')
+            : null,
           el('span', { class: 'aiv-job-time' }, timeAgo(j.createdAt)),
         ),
         el('p', { class: 'aiv-job-prompt', title: j.prompt }, j.prompt),
@@ -1265,6 +1278,30 @@ async function aivUpload(file, kind) {
   return j;
 }
 
+async function prefillAiFrom({ scriptId, videoId, includeVideo = false, label = '' }) {
+  try {
+    const r = await api('/aivideo/prefill', {
+      method: 'POST', body: { scriptId, videoId, includeVideo },
+    });
+    AIV_FORM.prompt = r.prompt || AIV_FORM.prompt;
+    if (r.firstFrame) AIV_FORM.firstFrame = r.firstFrame;
+    if (r.refVideos?.length) AIV_FORM.refVideos = r.refVideos.slice(0, 5);
+    AIV_FORM.source = {
+      type: r.source?.type || (scriptId ? 'script' : 'video'),
+      id: r.source?.id || scriptId || videoId,
+      title: r.source?.title || label || '',
+      label: scriptId ? '脚本库' : '素材库',
+    };
+    closeModal();
+    closeDrawer();
+    switchView('aivideo');
+    await loadAiVideo();
+    toast('已把内容填进 AI 视频，确认参数后再提交', 'ok', 4200);
+  } catch (e) {
+    toast(e.message, 'err', 6000);
+  }
+}
+
 async function submitAiVideo(btn) {
   if (!AIV_FORM.prompt.trim()) return toast('请填写提示词', 'err');
   btn.disabled = true;
@@ -1282,6 +1319,8 @@ async function submitAiVideo(btn) {
         lastFrame: AIV_FORM.lastFrame?.name || null,
         refVideos: AIV_FORM.refVideos.map(x => x.link || x.name),
         refAudios: AIV_FORM.refAudios.map(x => x.link || x.name),
+        sourceType: AIV_FORM.source?.type || 'manual',
+        sourceId: AIV_FORM.source?.id || null,
       },
     });
     AIV_FORM.prompt = '';
@@ -1305,6 +1344,9 @@ function openAiJobPreview(job) {
       el('div', { class: 'kt-player-meta' },
         el('b', {}, `${job.modelLabel} · ${job.params?.resolution || ''} · ${job.params?.duration || ''}s`),
         el('span', {}, job.prompt),
+        job.savePathAbs
+          ? el('span', { class: 'aiv-nas' }, `已存 NAS：${job.savePathAbs}`)
+          : null,
       ),
     ),
     footer: [
@@ -2180,7 +2222,8 @@ function scriptDetail(s, actions, stale = false) {
         )
       : null,
     el('div', { class: 'sacts' },
-      el('button', { class: 'btn btn-primary', onclick: async () => {
+      el('button', { class: 'btn btn-primary', onclick: () => prefillAiFrom({ scriptId: s.id, label: s.title }) }, '🎬 用这条脚本生成 AI 视频'),
+      el('button', { class: 'btn btn-ghost', onclick: async () => {
         const ok = await copyText(scriptPlainText(s));
         toast(ok ? '已复制整份脚本' : '复制失败，请用 .txt 导出', ok ? 'ok' : 'err');
       } }, '复制整份'),
@@ -3160,6 +3203,11 @@ function renderDrawer({ video: v, comments, downloads, siblings, similar, script
           },
         }),
       }, '⇄ 移动到…'),
+      el('button', {
+        class: 'btn btn-ghost',
+        title: '把这条素材的首帧和参考画面带进 AI 视频',
+        onclick: () => prefillAiFrom({ videoId: v.id, label: v.title, includeVideo: true }),
+      }, '🎬 AI 视频'),
       el('button', {
         class: 'btn btn-ghost',
         onclick: () => openEditVideo(v),

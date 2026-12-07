@@ -55,6 +55,10 @@ module.exports = {
     defaultModel: process.env.AIVIDEO_MODEL || 'wan-3.0',
     pollMs: Math.max(5000, Number(process.env.AIVIDEO_POLL_MS || 15000)),
     timeoutMs: Number(process.env.AIVIDEO_TIMEOUT_MS || 2 * 3600 * 1000),  // 官方任务上限 2 小时
+    // 成片额外落一份「可浏览」副本（默认在 NAS 的 data/exports/ai-video，File Station 可直接看）
+    saveDir: process.env.AIVIDEO_SAVE_DIR || path.join(dataDir, 'exports', 'ai-video'),
+    // 宿主机上的 data 目录（如 /volume1/docker/tk/tk-selector/data）：用于在界面里显示真实 NAS 路径
+    nasDataPath: (process.env.NAS_DATA_PATH || '').replace(/\/+$/, ''),
   },
 
   // ---- 群通知（企业微信 / 飞书 / 钉钉 群机器人 webhook）----

@@ -17,6 +17,7 @@ const multer = require('multer');
 const db = require('../db');
 const config = require('../config');
 const settings = require('../lib/settings');
+const media = require('../lib/media');
 const aivideo = require('../lib/aivideo');
 const { requireUser, requireAdmin } = require('../middleware');
 const { uuid } = require('../lib/util');
@@ -94,6 +95,69 @@ r.get('/aivideo/models', requireUser, (req, res) => {
   });
 });
 
+
+/* ---------------- 脚本库 / 素材库 → AI 视频（预填，不扣费） ---------------- */
+r.post('/aivideo/prefill', requireUser, async (req, res) => {
+  const b = req.body || {};
+  let video = null;
+  let sourceType = 'manual';
+  let sourceId = null;
+  let prompt = '';
+
+  if (b.scriptId) {
+    const script = db.prepare('SELECT * FROM scripts WHERE id = ?').get(String(b.scriptId));
+    if (!script) return res.status(404).json({ error: '脚本不存在' });
+    video = db.prepare('SELECT * FROM videos WHERE id = ?').get(script.video_id);
+    sourceType = 'script';
+    sourceId = script.id;
+    prompt = String(script.replicate_prompt || script.script_text || script.summary || script.hook || '').trim();
+    if (!prompt) prompt = `参考素材「${video?.title || '原片'}」的节奏与画面，生成一条竖屏带货短视频。`;
+  } else if (b.videoId) {
+    video = db.prepare('SELECT * FROM videos WHERE id = ?').get(String(b.videoId));
+    if (!video) return res.status(404).json({ error: '素材不存在' });
+    sourceType = 'video';
+    sourceId = video.id;
+    prompt = String(b.prompt || '').trim() ||
+      `参考素材「${video.title || video.orig_name || ''}」的画面风格与卖点，生成一条竖屏带货短视频，镜头稳定、有产品特写。`;
+  } else {
+    return res.status(400).json({ error: '需要 scriptId 或 videoId' });
+  }
+
+  // 从原视频抽首帧作为起始画面（失败就给空，用户可以手动上传）
+  let firstFrame = null;
+  if (video?.file_path) {
+    const srcAbs = path.join(config.mediaDir, video.file_path);
+    if (fs.existsSync(srcAbs)) {
+      const name = `pf-${uuid()}.jpg`;
+      const outAbs = path.join(refsDir, name);
+      const okFrame = await media.thumbnail(srcAbs, outAbs, Number(video.duration) || 0);
+      if (okFrame) firstFrame = { name, url: `/api/aivideo/refs/${encodeURIComponent(name)}` };
+    }
+  }
+
+  // 可选：把原素材作为参考视频（≤40MB 才带，避免超大请求）
+  const refVideos = [];
+  if (b.includeVideo && video?.file_path) {
+    const srcAbs = path.join(config.mediaDir, video.file_path);
+    try {
+      const st = fs.statSync(srcAbs);
+      if (st.size <= 40 * 1024 * 1024) {
+        const name = `pv-${uuid()}${path.extname(video.file_path) || '.mp4'}`;
+        fs.copyFileSync(srcAbs, path.join(refsDir, name));
+        refVideos.push({ path: name, name: video.title || video.orig_name || '原素材' });
+      }
+    } catch { /* 忽略 */ }
+  }
+
+  res.json({
+    ok: true,
+    prompt: prompt.slice(0, 20000),
+    firstFrame,
+    refVideos,
+    source: { type: sourceType, id: sourceId, title: video?.title || video?.orig_name || '' },
+  });
+});
+
 /* ---------------- 任务 ---------------- */
 function normRefs(v, kind) {
   const cap = kind === 'video' ? 5 : 3;
@@ -133,6 +197,8 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
       model,
       prompt: b.prompt,
       createdBy: req.user.id,
+      sourceType: ['script', 'video'].includes(String(b.sourceType)) ? String(b.sourceType) : 'manual',
+      sourceId: b.sourceId ? String(b.sourceId) : null,
       params: {
         resolution: res_,
         duration,
