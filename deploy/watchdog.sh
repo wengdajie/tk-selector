@@ -32,15 +32,28 @@ say() { echo "[$TS] $*" >> "$LOG"; }
 command -v curl >/dev/null 2>&1 || CURLOK=0
 : "${CURLOK:=1}"
 curl_health() {
+  # 注意：curl 失败时 -w 本身就会输出 000，再加 || echo 会拼成 000000
   [ "$CURLOK" = "1" ] || { echo "unknown"; return; }
-  curl -s -o /dev/null -w '%{http_code}' -m 8 "http://127.0.0.1:$APP_PORT/healthz" 2>/dev/null || echo "000"
+  code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 "http://127.0.0.1:$APP_PORT/healthz" 2>/dev/null)
+  [ -n "$code" ] || code=000
+  echo "$code"
 }
 
 # ---------- 主容器 ----------
 if ! $D inspect "$C" >/dev/null 2>&1; then
   say "容器 $C 不存在，执行 compose up"
   (cd "$DIR" && $D compose up -d >> "$LOG" 2>&1)
-  exit 0
+  # ---------- 心跳 ----------
+# 每小时最多一条：没有故障时日志否则永远是空的，无法确认 cron 是否真在跑
+BEAT=/tmp/tk-watchdog.beat
+NOW=$(date +%s)
+LAST=$(cat "$BEAT" 2>/dev/null || echo 0)
+if [ $((NOW - LAST)) -ge 3600 ]; then
+  echo "$NOW" > "$BEAT" 2>/dev/null
+  say "心跳：容器=$state 健康=$health /healthz=$(curl_health)"
+fi
+
+exit 0
 fi
 
 state=$($D inspect -f '{{.State.Status}}' "$C" 2>/dev/null)
