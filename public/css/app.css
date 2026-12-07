@@ -2324,3 +2324,104 @@ select { appearance: none; cursor: pointer; }
 .kt-player-video { max-height: 56vh; }
 .kt-player-frame { height: min(56vh, 520px); }
 .kt-player-acts { position: sticky; bottom: 0; background: var(--panel); padding: 8px 0 2px; }
+
+/* ========================= AI 视频（grsai 单条队列） ========================= */
+.aiv-page { display: grid; gap: 16px; }
+.aiv-form { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 16px; }
+.aiv-models { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.aiv-model {
+  position: relative; text-align: left; cursor: pointer;
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--tx2); display: flex; flex-direction: column; gap: 3px;
+  transition: border-color .15s, background .15s, color .15s;
+}
+.aiv-model:hover { border-color: var(--brand); }
+.aiv-model.on { border-color: var(--brand); background: var(--brand-soft, var(--panel-2)); color: var(--tx); }
+.aiv-model b { font-size: 12.5px; }
+.aiv-model span { font-size: 10px; color: var(--tx3); line-height: 1.4; }
+.aiv-check { position: absolute; top: 8px; right: 10px; font-style: normal; color: var(--brand); font-weight: 700; }
+
+.aiv-frames { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.aiv-frame-wrap { display: flex; flex-direction: column; gap: 6px; }
+.aiv-frame-wrap > label { font-size: 11px; color: var(--tx2); }
+.aiv-frame {
+  position: relative; height: 150px; border-radius: 10px; cursor: pointer;
+  border: 1px dashed var(--line); background: var(--panel-2);
+  display: grid; place-items: center; overflow: hidden;
+}
+.aiv-frame:hover { border-color: var(--brand); }
+.aiv-frame.has { border-style: solid; }
+.aiv-frame img { width: 100%; height: 100%; object-fit: cover; }
+.aiv-frame-ph { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--tx3); font-size: 11px; }
+.aiv-frame-ph b { font-size: 22px; font-weight: 400; line-height: 1; }
+.aiv-x {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  width: 22px; height: 22px; border-radius: 50%; cursor: pointer;
+  border: 0; background: rgba(0,0,0,.55); color: #fff; line-height: 1;
+}
+
+.aiv-refbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.aiv-url { flex: 1; min-width: 180px; height: 32px; }
+.aiv-refs { display: flex; flex-wrap: wrap; gap: 6px; }
+.aiv-ref {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 8px; border-radius: 8px; background: var(--panel-2);
+  border: 1px solid var(--line); font-size: 10.5px; color: var(--tx2);
+}
+.aiv-ref b { font-weight: 500; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aiv-ref button { border: 0; background: transparent; color: var(--tx3); cursor: pointer; font-size: 12px; padding: 0 2px; }
+.aiv-ref button:hover { color: var(--danger); }
+
+.aiv-prompt {
+  width: 100%; resize: vertical; min-height: 96px;
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--tx); font-size: 12.5px; line-height: 1.7;
+  font-family: inherit;
+}
+.aiv-prompt:focus { outline: none; border-color: var(--brand); }
+.aiv-params { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.aiv-params > label { font-size: 11px; color: var(--tx3); margin-left: 4px; }
+.aiv-params select { height: 32px; }
+
+.aiv-running { padding: 12px 14px; border-bottom: 1px solid var(--line); background: var(--panel-2); }
+.aiv-run-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
+.aiv-run-head b { font-size: 12px; }
+.aiv-run-time { font-size: 10px; color: var(--tx3); margin-left: auto; }
+.aiv-run-prompt { font-size: 11px; color: var(--tx2); margin-top: 6px; line-height: 1.6; max-height: 3.6em; overflow: hidden; }
+.aiv-bar { height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 8px; }
+.aiv-bar i { display: block; height: 100%; border-radius: 99px; background: var(--brand); transition: width .6s; }
+
+.aiv-job { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-top: 1px solid var(--line); }
+.aiv-thumb {
+  width: 46px; height: 62px; flex: none; border-radius: 8px; overflow: hidden;
+  background: var(--panel-2); display: grid; place-items: center; color: var(--tx3); font-size: 13px;
+}
+.aiv-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.aiv-job-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.aiv-job-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.aiv-job-top b { font-size: 11.5px; }
+.aiv-job-time { font-size: 10px; color: var(--tx3); margin-left: auto; }
+.aiv-job-prompt { font-size: 11px; color: var(--tx2); line-height: 1.55; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.aiv-err { font-size: 10.5px; color: var(--danger); line-height: 1.5; }
+.aiv-job-acts { display: flex; gap: 6px; flex-wrap: wrap; flex: none; }
+
+@media (max-width: 720px) {
+  .aiv-models { grid-template-columns: 1fr; }
+  .aiv-frames { grid-template-columns: 1fr; }
+  .aiv-frame { height: 120px; }
+  .aiv-job { flex-wrap: wrap; }
+  .aiv-job-acts { width: 100%; justify-content: flex-end; }
+}
+
+/* AI 视频参数下拉：显式上色，避免深色主题下变白块 */
+.aiv-params select {
+  height: 32px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--tx);
+  font-size: 11.5px; font-family: inherit;
+}
+.aiv-params select:focus { outline: none; border-color: var(--brand); }
+
+@media (max-width: 720px) {
+  .panel-head { flex-wrap: wrap; gap: 4px 9px; }
+  .panel-head h3 { white-space: nowrap; }
+}

@@ -130,20 +130,27 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_at INTEGER NOT NULL
 );
 
--- v1.14.0：Kalodata TikTok 视频榜单缓存（一个类目一行，避免每次打开首页都打 API）
-CREATE TABLE IF NOT EXISTS rank_cache (
-  cache_key  TEXT PRIMARY KEY,
-  payload    TEXT NOT NULL,
-  fetched_at INTEGER NOT NULL,
-  error      TEXT
+-- v1.19.0：AI 视频生成任务（单条队列；grsai 统一视频接口）
+CREATE TABLE IF NOT EXISTS ai_video_jobs (
+  id           TEXT PRIMARY KEY,
+  model        TEXT NOT NULL,
+  prompt       TEXT NOT NULL,
+  params       TEXT NOT NULL,              -- JSON：resolution / duration / aspectRatio / firstFrame / lastFrame / refVideos / refAudios / seed
+  remote_id    TEXT,                       -- 服务商任务 ID
+  status       TEXT NOT NULL,              -- queued | running | succeeded | failed | violation | canceled
+  progress     INTEGER NOT NULL DEFAULT 0,
+  error        TEXT,
+  result_path  TEXT,                       -- 入库后的相对 media 路径
+  result_url   TEXT,                       -- 服务商地址（2 小时有效，仅做兜底）
+  cover_path   TEXT,
+  credits      INTEGER,
+  created_by   TEXT,
+  created_at   INTEGER NOT NULL,
+  started_at   INTEGER,
+  finished_at  INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_aivideo_status ON ai_video_jobs(status, created_at DESC);
 
--- v1.16.0：榜单视频详情（销量 / GPM / 单次成交 / 逐日趋势），6 小时缓存
-CREATE TABLE IF NOT EXISTS rank_detail (
-  video_id   TEXT PRIMARY KEY,
-  payload    TEXT NOT NULL,
-  fetched_at INTEGER NOT NULL
-);
 `);
 
 // ---------- 轻量迁移 ----------

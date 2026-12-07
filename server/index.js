@@ -54,7 +54,7 @@ app.use('/api', require('./routes/stats'));
 app.use('/api', require('./routes/dashboard'));
 app.use('/api', require('./routes/scripts'));
 app.use('/api', require('./routes/settings'));
-app.use('/api', require('./routes/rank'));
+app.use('/api', require('./routes/aivideo'));
 
 // 服务重启时把卡在 pending/running 的拆解任务标记为失败（否则永远「拆解中」）
 require('./lib/scriptgen').recoverStale();
@@ -110,16 +110,8 @@ app.listen(config.port, config.host, () => {
   scanner.startScheduler();
   try { require('./lib/qcworker').start(); } catch (e) { console.warn('[qc] 启动失败:', e.message); }
   try { require('./lib/proxy').recoverStale(); require('./lib/proxy').gc(); } catch (e) { console.warn('[proxy] 启动复位/清理失败:', e.message); }
-  try {
-    const tiktokdl = require('./lib/tiktokdl');
-    tiktokdl.sweepCaches();                                  // 启动清一次旧缓存
-    const sweepTimer = setInterval(() => {
-      try { tiktokdl.sweepCaches(); } catch (e) { console.warn('[cache] 清理失败:', e.message); }
-    }, 30 * 60 * 1000);                                      // 之后每 30 分钟
-    sweepTimer.unref?.();
-  } catch (e) { console.warn('[cache] 缓存清理启动失败:', e.message); }
   try { require('./lib/reconcile').reconcileMedia(); } catch (e) { console.warn('[reconcile] 启动对账失败:', e.message); }
-  try { require('./lib/kalodata').startScheduler(); } catch (e) { console.warn('[kalodata] 定时刷新启动失败:', e.message); }
+  try { require('./lib/aivideo').start(); } catch (e) { console.warn('[aivideo] 启动失败:', e.message); }
 });
 
 module.exports = app;

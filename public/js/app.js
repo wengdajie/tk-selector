@@ -78,11 +78,9 @@ const S = {
   scriptFilter: 'all',
   drawerScripts: [],
   ai: null,
-  rank: null,          // Kalodata TikTok 视频榜单缓存
-  rankCat: 0,          // 当前选中的类目 tab
-  rankRegion: localStorage.getItem('tk.rank.region') || '',   // 当前站点（全员可切）
-  rankDetails: {},     // video_id -> 详情（销量 / GPM / 趋势）
-  rankDetailLoading: new Set(),
+  aivideoMeta: null,
+  aivideoJobs: [],
+  aivideoQueue: null,
 };
 
 const VIEW_META = {
@@ -91,7 +89,7 @@ const VIEW_META = {
   library: { title: '素材库', sub: '沉淀下来的通用素材，随时取用' },
   requests: { title: '视频需求', sub: '运营发需求，拍摄认领交付' },
   scripts: { title: '脚本库', sub: 'AI 把成片拆成钩子、分镜和口播稿' },
-  rank: { title: 'TikTok 榜单', sub: 'Kalodata · 过去 15 天热销视频，可直接下载或存素材库' },
+  aivideo: { title: 'AI 视频', sub: '首尾帧 + 参考素材，AI 直接出片（单条队列）' },
   records: { title: '下载记录', sub: '谁在什么时候拿走了哪条素材' },
   members: { title: '成员', sub: '团队账号与分工' },
   settings: { title: '系统设置', sub: '管理员统一管理 AI 拆解等配置' },
@@ -406,7 +404,7 @@ function switchView(view, force = false) {
   const showSearch = ['daily', 'library', 'requests', 'scripts'].includes(view);
   const searchBox = document.querySelector('.search');
   if (searchBox) searchBox.style.display = showSearch ? '' : 'none';
-  $('#uploadBtn').style.display = ['dashboard', 'records', 'members', 'scripts', 'settings', 'rank'].includes(view) ? 'none' : '';
+  $('#uploadBtn').style.display = ['dashboard', 'records', 'members', 'scripts', 'settings', 'aivideo'].includes(view) ? 'none' : '';
   S.offset = 0;
   renderToolbar();
   reload();
@@ -648,9 +646,9 @@ async function reload() {
   else if (S.view === 'daily' || S.view === 'library') await loadVideos();
   else if (S.view === 'requests') await loadRequests();
   else if (S.view === 'scripts') await loadScripts();
+  else if (S.view === 'aivideo') await loadAiVideo();
   else if (S.view === 'records') await loadRecords();
   else if (S.view === 'members') await loadMembers();
-  else if (S.view === 'rank') await loadRank();
   else if (S.view === 'settings') await loadSettings();
 }
 
@@ -976,475 +974,366 @@ function renderDashboard(d) {
   view.append(root);
 }
 
-/* ========================= TikTok 视频榜单（Kalodata） ========================= */
-const CURRENCY_SIGN = { USD: '$', CNY: '¥', GBP: '£', EUR: '€', JPY: 'JP¥', BRL: 'R$', MXN: 'MX$' };
 
-function ktMoney(n, cur) {
-  const v = Number(n) || 0;
-  const sign = CURRENCY_SIGN[cur] || (cur ? cur + ' ' : '');
-  if (v >= 1e6) return sign + (v / 1e6).toFixed(2) + 'M';
-  if (v >= 1e4) return sign + (v / 1e4).toFixed(1) + '万';
-  return sign + v.toLocaleString('zh-CN', { maximumFractionDigits: 0 });
-}
-function ktCount(n) {
-  const v = Number(n) || 0;
-  if (v >= 1e8) return (v / 1e8).toFixed(2) + '亿';
-  if (v >= 1e4) return (v / 1e4).toFixed(1) + '万';
-  return v.toLocaleString('zh-CN');
-}
-const ktVideoUrl = v => (v.belonged_creator_handle
-  ? `https://www.tiktok.com/@${v.belonged_creator_handle}/video/${v.video_id}`
-  : `https://www.tiktok.com/video/${v.video_id}`);
+/* ========================= AI 视频（grsai · 单条队列） ========================= */
+const AIV_FORM = {
+  model: '',
+  resolution: '',
+  duration: 5,
+  aspectRatio: '9:16',
+  prompt: '',
+  firstFrame: null,   // { name, url }
+  lastFrame: null,
+  refVideos: [],      // { name, url } 或 { name, link }
+  refAudios: [],
+};
+let aivPoll = null;
 
-async function loadRank() {
-  $('#view').replaceChildren(skeleton(5));
-  const region = S.rankRegion || '';
+const AIV_STATUS = {
+  queued: { label: '排队中', cls: 'wait' },
+  running: { label: '生成中', cls: 'run' },
+  succeeded: { label: '已完成', cls: 'ok' },
+  failed: { label: '失败', cls: 'high' },
+  violation: { label: '违规', cls: 'high' },
+  canceled: { label: '已取消', cls: '' },
+};
+
+async function loadAiVideo() {
+  $('#view').replaceChildren(skeleton(4));
   try {
-    let r = await api('/rank/videos' + (region ? `?region=${encodeURIComponent(region)}` : ''));
-    S.rank = r;
-    S.rankRegion = r.region;
-    localStorage.setItem('tk.rank.region', r.region);
-    if (S.view !== 'rank') return;
-    renderRankView();
-    // 切到没缓存的站点：后台正在预热，轮询到有数据为止
-    if (r.configured && !r.ready && r.refreshing) {
-      for (let i = 0; i < 10; i++) {
-        await new Promise(res => setTimeout(res, 2500));
-        if (S.view !== 'rank' || S.rankRegion !== r.region) return;
-        const nr = await api(`/rank/videos?region=${encodeURIComponent(r.region)}`);
-        S.rank = nr;
-        renderRankView();
-        if (nr.ready || !nr.refreshing) return;
-      }
-    }
+    const [m, j] = await Promise.all([api('/aivideo/models'), api('/aivideo/jobs')]);
+    S.aivideoMeta = m;
+    S.aivideoJobs = j.items || [];
+    S.aivideoQueue = j.queue || null;
+    const models = m.models || {};
+    if (!models[AIV_FORM.model]) AIV_FORM.model = m.defaultModel || Object.keys(models)[0] || '';
+    const meta = models[AIV_FORM.model];
+    if (meta && !meta.resolutions.includes(AIV_FORM.resolution)) AIV_FORM.resolution = meta.resolutions[1] || meta.resolutions[0];
+    if (S.view === 'aivideo') renderAiVideoView();
+    startAivPoll();
   } catch (e) {
-    $('#view').replaceChildren(emptyState({ icon: '!', title: '榜单加载失败', message: e.message }));
+    $('#view').replaceChildren(emptyState({ icon: '!', title: 'AI 视频加载失败', message: e.message }));
   }
 }
 
-function setRankRegion(code) {
-  if (!code || code === S.rankRegion) return;
-  S.rankRegion = code;
-  S.rankCat = 0;
-  S.rankDetails = {};
-  localStorage.setItem('tk.rank.region', code);
-  loadRank();
+function startAivPoll() {
+  if (aivPoll) return;
+  aivPoll = setInterval(async () => {
+    if (S.view !== 'aivideo') { clearInterval(aivPoll); aivPoll = null; return; }
+    try {
+      const j = await api('/aivideo/jobs');
+      S.aivideoJobs = j.items || [];
+      S.aivideoQueue = j.queue || null;
+      const box = document.getElementById('aivQueue');
+      if (box) box.replaceChildren(...aivQueueBody());
+    } catch { /* 轮询失败静默，下次再试 */ }
+  }, 4000);
 }
 
-function openRegionPicker() {
-  const regions = S.rank?.regions || [];
-  const body = el('div', { class: 'region-grid' },
-    ...regions.map(code => el('button', {
-      class: 'region-item' + (code === S.rankRegion ? ' on' : ''),
-      onclick: () => { closeModal(); setRankRegion(code); },
-    },
-      el('img', { class: 'region-flag', src: `/flags/${code.toLowerCase()}.png`, alt: '' }),
-      el('span', {}, REGION_LABEL[code] || code),
-      el('em', {}, code),
-    )));
-  openModal({ title: '选择站点', body, wide: true });
-}
-
-function renderRankView() {
+function renderAiVideoView() {
+  const meta = S.aivideoMeta || {};
+  const models = meta.models || {};
   const view = $('#view');
   view.innerHTML = '';
-  const r = S.rank;
-
-  if (!r) {
-    view.append(emptyState({ icon: '◔', title: '榜单暂不可用', message: '接口没有返回数据，稍后再试' }));
-    return;
-  }
-
-  if (!r.configured) {
-    view.append(el('section', { class: 'panel-card kt-card kt-setup' },
-      el('div', { class: 'kt-setup-ico' }, icon('flame', 22)),
-      el('div', {},
-        el('b', {}, '还没接上 Kalodata'),
-        el('p', {}, '在系统设置里填入 Kalodata API Key，并识别「保护壳 / 屏幕保护膜 / 皮肤」类目，这里就会显示过去 15 天的 TikTok 热销视频榜。'),
-      ),
-      S.user?.role === 'admin'
-        ? el('button', { class: 'btn btn-primary sm', onclick: () => switchView('settings') }, '去设置 →')
-        : el('span', { class: 'pill' }, '请联系管理员配置')));
-    return;
-  }
-
-  const cats = r.categories || [];
-  if (!cats.length) {
-    view.append(emptyState({ icon: '◔', title: '还没有配置类目', message: '去系统设置里添加类目，或点「自动识别」按名称补齐类目 ID' }));
-    return;
-  }
-
-  const tabs = el('div', { class: 'kt-tabs' });
-  const body = el('div', { class: 'kt-body' });
-  const meta = el('span', { class: 'kt-meta' });
-
-  const paint = () => {
-    const idx = Math.min(Math.max(0, S.rankCat), cats.length - 1);
-    S.rankCat = idx;
-    tabs.replaceChildren(...cats.map((c, i) => el('button', {
-      class: 'kt-tab' + (i === idx ? ' on' : ''),
-      onclick: () => { S.rankCat = i; paint(); },
-    },
-      el('span', {}, c.name),
-      el('em', {}, c.id ? (c.items.length ? String(c.items.length) : '0') : '未配置'),
-    )));
-
-    const c = cats[idx];
-    meta.textContent = c.fetchedAt ? `更新于 ${timeAgo(c.fetchedAt)}` : '尚未拉取';
-
-    if (!c.id) {
-      body.replaceChildren(el('div', { class: 'kt-empty' },
-        el('b', {}, `「${c.name}」还没有类目 ID`),
-        el('p', {}, '去系统设置点「自动识别类目」，或按 Kalodata 类目页里的 ID 手动填写。'),
-        el('button', { class: 'btn btn-ghost sm', onclick: () => switchView('settings') }, '去设置')));
-      return;
-    }
-    if (c.error) {
-      body.replaceChildren(el('div', { class: 'kt-empty err' },
-        el('b', {}, '这次刷新失败了，下面是上一次的数据'),
-        el('p', {}, c.error)));
-      if (c.items.length) {
-        body.append(renderRankRows(c.items, r.currency));
-        hydrateRankDetails(c.items);
-      }
-      return;
-    }
-    if (!c.items.length) {
-      body.replaceChildren(el('div', { class: 'kt-empty' },
-        el('b', {}, r.refreshing ? '正在拉取该站点数据…' : '该站点还没有数据'),
-        el('p', {}, r.refreshing
-          ? '首次切到该站点需要预热，通常几秒到半分钟；页面会自动更新。'
-          : '数据会按设置的时间自动更新，也可以切换到已缓存的其他站点。')));
-      return;
-    }
-    body.replaceChildren(renderRankRows(c.items, r.currency));
-    hydrateRankDetails(c.items);
-  };
-  paint();
-
-  const regionBtn = el('button', {
-    class: 'region-btn', onclick: openRegionPicker, title: '切换站点（所有成员都可以切）',
-  },
-    el('img', { class: 'region-flag', src: `/flags/${String(r.region).toLowerCase()}.png`, alt: '' }),
-    el('span', {}, REGION_LABEL[r.region] || r.region),
-    el('span', { class: 'region-code' }, r.region),
-    el('i', { class: 'region-caret' }, '▾'),
-  );
-
-  const downloadHint = r.download?.ready
-    ? null
-    : el('div', { class: 'kt-hint' },
-        el('span', {}, '下载 / 播放走 Kalodata 视频 CDN，填好 API Key 即可；解析接口 / yt-dlp 只在兜底时使用。'),
-        S.user?.role === 'admin'
-          ? el('button', { class: 'btn btn-ghost sm', onclick: () => switchView('settings') }, '去配置')
-          : null);
-
-  const total = cats.reduce((a, x) => a + x.items.length, 0);
-  view.append(el('div', { class: 'rank-page' },
-    el('div', { class: 'rank-head' },
-      regionBtn,
-      el('span', { class: 'rank-head-hint' }, '站点对所有成员开放，数据按设置的时间自动更新'),
-    ),
-    el('section', { class: 'panel-card kt-card' },
-      el('div', { class: 'kt-bar' }, tabs, el('span', { style: { flex: 1 } }), meta),
-      el('div', { class: 'kt-swipe' }, '← 左右滑动查看全部指标 →'),
-      body,
-      el('div', { class: 'kt-foot' },
-        `数据来源 Kalodata · ${r.region} · ${r.from} ~ ${r.to} · 按成交金额排序 · 共 ${total} 条（单类目最多 ${r.pageSize * r.maxPages} 条）`,
-        r.lastError ? el('span', { class: 'kt-warn', title: r.lastError }, ' · 部分类目刷新异常') : null,
-      )),
-    downloadHint,
+  view.append(el('div', { class: 'aiv-page' },
+    panel('AI 视频生成', '首尾帧 + 参考视频 / 音频 · grsai 三个视频模型 · 单条队列出片', aivFormBody(models, meta)),
+    panel('生成队列', '同一时间只跑一条；出片后自动下载并存入素材库', el('div', { id: 'aivQueue' }, ...aivQueueBody())),
   ));
 }
 
-async function downloadRankVideo(v, btn) {
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '下载中…';
-  try {
-    const res = await fetch(mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/download?region=${encodeURIComponent(S.rankRegion)}`));
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      throw new Error(j.error || `下载失败（HTTP ${res.status}）`);
-    }
-    const blob = await res.blob();
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = String(v.video_title || v.video_id).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) + '.mp4';
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 8000);
-    toast('已开始下载原片');
-  } catch (e) {
-    toast(e.message, 'err', 7000);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-}
+function aivFormBody(models, meta) {
+  const configured = !!meta.configured;
+  const modelKeys = Object.keys(models);
+  const cur = models[AIV_FORM.model] || models[modelKeys[0]] || {};
+  const canVideos = cur?.supports?.videos !== false;
 
-async function saveRankVideo(v, btn) {
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '转存中…';
-  try {
-    const r = await api(`/rank/videos/${encodeURIComponent(v.video_id)}/save`, {
-      method: 'POST', body: { region: S.rankRegion },
-    });
-    toast(r.duplicate ? '素材库里已有同一条，已跳过重复入库' : `已存入素材库：${r.video?.title || v.video_title || ''}`, 'ok', 3200);
-  } catch (e) {
-    toast(e.message, 'err', 7000);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-}
-
-function ktDur(sec) {
-  const n = Number(sec);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  const m = Math.floor(n / 60);
-  const s = Math.round(n % 60);
-  return m ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
-}
-
-/** 逐日趋势 sparkline；全 0 或不足 2 个点返回空 */
-function ktSpark(values) {
-  const arr = (Array.isArray(values) ? values : []).map(Number).filter(Number.isFinite);
-  if (arr.length < 2 || arr.every(v => v === 0)) return '';
-  const w = 92, h = 26, pad = 3;
-  const max = Math.max(...arr), min = Math.min(...arr);
-  const span = max - min || 1;
-  const pts = arr.map((v, i) => {
-    const x = pad + (i / (arr.length - 1)) * (w - pad * 2);
-    const y = h - pad - ((v - min) / span) * (h - pad * 2);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(' ');
-  return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
-}
-
-const ktMoney2 = (n, cur) => (CURRENCY_SIGN[cur] || (cur ? cur + ' ' : '')) + (Number(n) || 0).toFixed(2);
-const ktAvaColor = s => {
-  let h = 0;
-  for (const ch of String(s || '?')) h = (h * 31 + ch.charCodeAt(0)) % 360;
-  return `hsl(${h} 62% 48%)`;
-};
-
-function applyRankDetails() {
-  document.querySelectorAll('.kt-item[data-vid]').forEach(row => {
-    const d = S.rankDetails[row.dataset.vid];
-    if (!d || d.error) return;
-    const set = (k, text) => {
-      const n = row.querySelector(`[data-kd="${k}"]`);
-      if (n && text != null && text !== '') n.textContent = text;
-    };
-    if (d.duration) set('dur', ktDur(d.duration));
-    if (d.sales_volumn != null) set('sales', ktCount(d.sales_volumn));
-    if (d.video_gpm != null) set('gpm', ktMoney2(d.video_gpm, S.rank?.currency));
-    if (d.ad_cpa != null) set('cpa', ktMoney2(d.ad_cpa, S.rank?.currency));
-    const sp = row.querySelector('[data-kd="trend"]');
-    if (sp && !sp.dataset.done) {
-      const svg = ktSpark(d.revenue_trend);
-      if (svg) { sp.innerHTML = svg; sp.dataset.done = '1'; }
-    }
-  });
-}
-
-async function hydrateRankDetails(items) {
-  applyRankDetails();
-  const ids = items.slice(0, 20).map(v => String(v.video_id))
-    .filter(id => !S.rankDetails[id] && !S.rankDetailLoading.has(id));
-  if (!ids.length) return;
-  ids.forEach(id => S.rankDetailLoading.add(id));
-  try {
-    const r = await api('/rank/details', { method: 'POST', body: { ids, region: S.rankRegion } });
-    Object.assign(S.rankDetails, r.items || {});
-  } catch { /* 详情不是关键路径，失败就保持占位 */ }
-  finally { ids.forEach(id => S.rankDetailLoading.delete(id)); }
-  if (S.view === 'rank') applyRankDetails();
-}
-
-function openRankPlayer(v) {
-  const ready = !!S.rank?.download?.ready;
-  const id = encodeURIComponent(v.video_id);
-  const overlay = el('div', { class: 'kt-player-loading' }, ready ? '正在加载视频…' : '正在加载 TikTok 播放器…');
-  const media = ready
-      ? el('video', {
-          class: 'kt-player-video', controls: true, playsinline: true, preload: 'metadata',
-          src: mediaUrl(`/api/rank/videos/${id}/play?region=${encodeURIComponent(S.rankRegion)}`),
-          oncanplay: () => overlay.remove(),
-          onerror: () => { overlay.textContent = '视频加载失败：请检查 Kalodata API Key 是否可用'; },
-        })
-    : el('iframe', {
-        class: 'kt-player-frame',
-        src: `https://www.tiktok.com/embed/v2/${id}`,
-        allow: 'autoplay; encrypted-media; picture-in-picture',
-        allowfullscreen: true,
-        onload: () => overlay.remove(),
-      });
-  if (!ready) {
-    setTimeout(() => {
-      if (overlay.isConnected) overlay.textContent = '播放器加载超时：这台设备可能访问不了 TikTok';
-    }, 8000);
-  }
-  const body = el('div', { class: 'modal-body kt-player' },
-    el('div', { class: 'kt-player-box' }, media, overlay),
-    el('div', { class: 'kt-player-meta' },
-      el('b', {}, v.video_title || '视频预览'),
-      el('span', {}, v.belonged_creator_handle ? `@${v.belonged_creator_handle}` : ''),
-    ),
-    ready
-      ? null
-      : el('p', { class: 'sethint' },
-          '当前用 TikTok 官方播放器在线预览；如果一直空白，说明这台设备访问不了 TikTok。配置「视频解析接口」后会改为服务端代理播放，不依赖本机网络。'),
+  const modelChips = el('div', { class: 'aiv-models' },
+    ...modelKeys.map(key => el('button', {
+      class: 'aiv-model' + (AIV_FORM.model === key ? ' on' : ''),
+      type: 'button',
+      onclick: () => {
+        AIV_FORM.model = key;
+        const m = models[key];
+        if (!m.resolutions.includes(AIV_FORM.resolution)) AIV_FORM.resolution = m.resolutions[1] || m.resolutions[0];
+        AIV_FORM.duration = Math.min(AIV_FORM.duration, m.maxDuration);
+        renderAiVideoView();
+      },
+    },
+      el('b', {}, models[key].label),
+      el('span', {}, models[key].note || ''),
+      AIV_FORM.model === key ? el('i', { class: 'aiv-check' }, '✓') : null,
+    )),
   );
-  // 操作按钮放 footer：固定在滚动区外，窗口再矮也不会被裁掉
+
+  const frameBox = (which, label) => {
+    const curRef = AIV_FORM[which];
+    const box = el('div', { class: 'aiv-frame' + (curRef ? ' has' : ''), onclick: () => pickFrame(which) },
+      curRef
+        ? el('img', { src: mediaUrl(curRef.url || curRef.link || ''), alt: '' })
+        : el('div', { class: 'aiv-frame-ph' }, el('b', {}, '+'), el('span', {}, label)),
+      curRef ? el('button', {
+        class: 'aiv-x', type: 'button', title: '移除',
+        onclick: e => { e.stopPropagation(); AIV_FORM[which] = null; renderAiVideoView(); },
+      }, '×') : null,
+    );
+    return el('div', { class: 'aiv-frame-wrap' }, el('label', {}, label), box);
+  };
+
+  const refBlock = (kind, label, cap) => {
+    const list = AIV_FORM[kind];
+    const listEl = el('div', { class: 'aiv-refs' },
+      ...list.map((r, i) => el('span', { class: 'aiv-ref' },
+        el('b', {}, r.name || r.link),
+        el('button', { type: 'button', title: '移除', onclick: () => { list.splice(i, 1); renderAiVideoView(); } }, '×'),
+      )),
+    );
+    const urlInput = el('input', { class: 'aiv-url', placeholder: '或粘贴公网 URL' });
+    const addBtn = el('button', {
+      class: 'btn btn-ghost sm', type: 'button',
+      onclick: () => {
+        const v = urlInput.value.trim();
+        if (!/^https?:\/\//i.test(v)) return toast('请填 http(s) 开头的公网地址', 'err');
+        if (list.length >= cap) return toast(`最多 ${cap} 个`, 'err');
+        list.push({ name: `链接 ${list.length + 1}`, link: v });
+        renderAiVideoView();
+      },
+    }, '添加链接');
+    const fileBtn = el('button', {
+      class: 'btn btn-ghost sm', type: 'button',
+      onclick: () => pickRef(kind),
+    }, `上传文件（${list.length}/${cap}）`);
+
+    return el('div', { class: 'field aiv-refblock' },
+      el('label', {}, label),
+      el('div', { class: 'aiv-refbar' }, fileBtn, urlInput, addBtn),
+      listEl,
+      el('p', { class: 'sethint' }, kind === 'refVideos'
+        ? '最多 5 段、总时长 ≤ 15s；URL 必须是服务商能访问的公网地址。' + (canVideos ? '' : `（${cur.label} 不支持参考视频，已忽略）`)
+        : '最多 3 段、总时长 ≤ 15s。'),
+    );
+  };
+
+  const ratioSel = el('select', { onchange: e => { AIV_FORM.aspectRatio = e.target.value; } },
+    ...['9:16', '16:9', '1:1', '4:3', '3:4'].map(v => el('option', { value: v, selected: AIV_FORM.aspectRatio === v }, v)));
+  const resSel = el('select', { onchange: e => { AIV_FORM.resolution = e.target.value; } },
+    ...(cur.resolutions || ['720p']).map(v => el('option', { value: v, selected: AIV_FORM.resolution === v }, v)));
+  const durSel = el('select', { onchange: e => { AIV_FORM.duration = Number(e.target.value); } },
+    ...Array.from({ length: Math.max(1, cur.maxDuration - 1) }, (_, i) => i + 2)
+      .map(v => el('option', { value: v, selected: Number(AIV_FORM.duration) === v }, `${v}s`)));
+
+  const prompt = el('textarea', {
+    class: 'aiv-prompt', rows: 5,
+    placeholder: '请输入视频内容、镜头、对白和声音等要求（越具体越可控）',
+    value: AIV_FORM.prompt,
+    oninput: e => { AIV_FORM.prompt = e.target.value; },
+  });
+
+  const submit = el('button', {
+    class: 'btn btn-primary', type: 'button',
+    disabled: !configured,
+    onclick: e => submitAiVideo(e.currentTarget),
+  }, configured ? '开始生成（排队）' : '先在设置里填 API Key');
+
+  return el('div', { class: 'aiv-form' },
+    modelChips,
+    !configured ? el('p', { class: 'sethint' }, '管理员请在「系统设置 → AI 视频」里填 grsai API Key；与 AI 脚本拆解的 Key 相同即可复用。') : null,
+    el('div', { class: 'aiv-frames' }, frameBox('firstFrame', '首帧'), frameBox('lastFrame', '尾帧')),
+    refBlock('refVideos', '参考视频', 5),
+    refBlock('refAudios', '参考音频', 3),
+    prompt,
+    el('div', { class: 'aiv-params' },
+      el('label', {}, '画面比例'), ratioSel,
+      el('label', {}, '分辨率'), resSel,
+      el('label', {}, '时长'), durSel,
+      el('span', { style: { flex: 1 } }),
+      submit,
+    ),
+    el('p', { class: 'sethint' }, '单条队列：正在生成时提交的任务会排队；出片后自动下载到「素材库」并抽封面。'),
+  );
+}
+
+function aivQueueBody() {
+  const q = S.aivideoQueue || {};
+  const jobs = S.aivideoJobs || [];
+  const out = [];
+  const running = q.running;
+  if (running) {
+    const pct = Math.max(3, Math.min(99, running.progress || 0));
+    out.push(el('div', { class: 'aiv-running' },
+      el('div', { class: 'aiv-run-head' },
+        el('span', { class: 'pill run' }, '生成中'),
+        el('b', {}, `${running.modelLabel} · ${running.params?.resolution || ''} · ${running.params?.duration || ''}s`),
+        el('span', { class: 'aiv-run-time' }, timeAgo(running.startedAt || running.createdAt)),
+        el('button', {
+          class: 'btn btn-ghost sm', type: 'button',
+          onclick: async () => { await api(`/aivideo/jobs/${running.id}/cancel`, { method: 'POST' }); loadAiVideo(); },
+        }, '取消'),
+      ),
+      el('div', { class: 'aiv-bar' }, el('i', { style: { width: pct + '%' } })),
+      el('p', { class: 'aiv-run-prompt' }, running.prompt),
+    ));
+  } else if (q.queued > 0) {
+    out.push(el('p', { class: 'sethint' }, `队列中有 ${q.queued} 条等待生成…`));
+  }
+
+  const done = jobs.filter(j => j.id !== running?.id);
+  if (!done.length && !running) {
+    out.push(emptyState({ icon: '✦', title: '还没有生成记录', message: '填好参数后点「开始生成」，第一条会立即开始' }));
+  }
+  for (const j of done.slice(0, 20)) {
+    const st = AIV_STATUS[j.status] || { label: j.status, cls: '' };
+    const pct = Math.max(3, Math.min(99, j.progress || 0));
+    out.push(el('div', { class: 'aiv-job' },
+      el('div', { class: 'aiv-thumb' },
+        j.status === 'succeeded'
+          ? el('img', {
+              src: mediaUrl(`/api/aivideo/jobs/${j.id}/cover`), alt: '', loading: 'lazy',
+              onerror: e => { e.currentTarget.remove(); },
+            })
+          : el('span', {}, j.status === 'queued' ? '…' : '✕'),
+      ),
+      el('div', { class: 'aiv-job-main' },
+        el('div', { class: 'aiv-job-top' },
+          el('span', { class: 'pill ' + st.cls }, st.label),
+          el('b', {}, `${j.modelLabel} · ${j.params?.resolution || ''} · ${j.params?.duration || ''}s`),
+          el('span', { class: 'aiv-job-time' }, timeAgo(j.createdAt)),
+        ),
+        el('p', { class: 'aiv-job-prompt', title: j.prompt }, j.prompt),
+        j.status === 'running' ? el('div', { class: 'aiv-bar' }, el('i', { style: { width: pct + '%' } })) : null,
+        j.error ? el('p', { class: 'aiv-err' }, j.error) : null,
+      ),
+      el('div', { class: 'aiv-job-acts' },
+        j.status === 'succeeded'
+          ? el('button', { class: 'btn btn-ghost sm', type: 'button', onclick: () => openAiJobPreview(j) }, '预览')
+          : null,
+        j.status === 'succeeded'
+          ? el('button', { class: 'btn btn-ghost sm', type: 'button', onclick: e => downloadAiJob(j, e.currentTarget) }, '下载')
+          : null,
+        j.status === 'queued'
+          ? el('button', { class: 'btn btn-ghost sm', type: 'button', onclick: async () => { await api(`/aivideo/jobs/${j.id}/cancel`, { method: 'POST' }); loadAiVideo(); } }, '取消')
+          : null,
+      ),
+    ));
+  }
+  return out;
+}
+
+async function pickFrame(which) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/bmp';
+  input.onchange = async () => {
+    const f = input.files?.[0];
+    if (!f) return;
+    try {
+      const r = await aivUpload(f, 'image');
+      AIV_FORM[which] = { name: r.name, url: r.url };
+      renderAiVideoView();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  input.click();
+}
+
+async function pickRef(kind) {
+  const cap = kind === 'refVideos' ? 5 : 3;
+  if (AIV_FORM[kind].length >= cap) return toast(`最多 ${cap} 个`, 'err');
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = kind === 'refVideos' ? 'video/mp4,video/quicktime,video/webm' : 'audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg';
+  input.onchange = async () => {
+    const f = input.files?.[0];
+    if (!f) return;
+    try {
+      const r = await aivUpload(f, kind === 'refVideos' ? 'video' : 'audio');
+      AIV_FORM[kind].push({ name: f.name, url: r.url });
+      renderAiVideoView();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  input.click();
+}
+
+async function aivUpload(file, kind) {
+  const fd = new FormData();
+  fd.append('file', file);
+  const res = await fetch(`/api/aivideo/upload?kind=${kind}`, {
+    method: 'POST',
+    headers: { 'x-user-id': S.user?.id || '' },
+    body: fd,
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.error || `上传失败 (${res.status})`);
+  return j;
+}
+
+async function submitAiVideo(btn) {
+  if (!AIV_FORM.prompt.trim()) return toast('请填写提示词', 'err');
+  btn.disabled = true;
+  btn.textContent = '提交中…';
+  try {
+    const r = await api('/aivideo/jobs', {
+      method: 'POST',
+      body: {
+        model: AIV_FORM.model,
+        prompt: AIV_FORM.prompt,
+        resolution: AIV_FORM.resolution,
+        duration: AIV_FORM.duration,
+        aspectRatio: AIV_FORM.aspectRatio,
+        firstFrame: AIV_FORM.firstFrame?.name || null,
+        lastFrame: AIV_FORM.lastFrame?.name || null,
+        refVideos: AIV_FORM.refVideos.map(x => x.link || x.name),
+        refAudios: AIV_FORM.refAudios.map(x => x.link || x.name),
+      },
+    });
+    AIV_FORM.prompt = '';
+    toast('已提交，进入单条队列', 'ok');
+    S.aivideoQueue = r.queue || null;
+    await loadAiVideo();
+  } catch (e) {
+    toast(e.message, 'err', 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始生成（排队）';
+  }
+}
+
+function openAiJobPreview(job) {
+  const src = mediaUrl(`/api/aivideo/jobs/${job.id}/file`);
   openModal({
-    title: '视频预览', body, wide: true,
+    title: 'AI 成片', wide: true,
+    body: el('div', { class: 'modal-body kt-player' },
+      el('video', { class: 'kt-player-video', src, controls: true, autoplay: true, playsinline: true }),
+      el('div', { class: 'kt-player-meta' },
+        el('b', {}, `${job.modelLabel} · ${job.params?.resolution || ''} · ${job.params?.duration || ''}s`),
+        el('span', {}, job.prompt),
+      ),
+    ),
     footer: [
-      el('a', { class: 'btn btn-ghost sm', href: ktVideoUrl(v), target: '_blank', rel: 'noopener' }, '在 TikTok 打开'),
-      el('button', { class: 'btn btn-primary sm', onclick: e => saveRankVideo(v, e.currentTarget) }, '存素材库'),
+      el('button', { class: 'btn btn-ghost sm', type: 'button', onclick: e => downloadAiJob(job, e.currentTarget) }, '下载'),
+      el('button', { class: 'btn btn-primary sm', type: 'button', onclick: () => { closeModal(); switchView('library'); } }, '去素材库'),
     ],
   });
 }
 
-function renderRankRows(items, currency) {
-  const head = el('div', { class: 'kt-row kt-head' },
-    el('span', {}, '#'),
-    el('span', {}, '视频内容'),
-    el('span', {}, '达人信息'),
-    el('span', { class: 'kt-num' }, '成交金额'),
-    el('span', { class: 'kt-num' }, '销量'),
-    el('span', { class: 'kt-num' }, '成交趋势'),
-    el('span', { class: 'kt-num' }, '观看次数'),
-    el('span', { class: 'kt-num' }, '千次观看成交额'),
-    el('span', { class: 'kt-num' }, '单次成交'),
-    el('span', { class: 'kt-num' }, '操作'),
-  );
-  const rows = items.map((v, i) => {
-    const handle = String(v.belonged_creator_handle || '').replace(/^@/, '');
-    return el('div', { class: 'kt-row kt-item', dataset: { vid: String(v.video_id) } },
-      el('span', { class: 'kt-no' + (i < 3 ? ' kt-top' : '') }, String(i + 1)),
-      el('span', { class: 'kt-main' },
-        el('span', {
-          class: 'kt-cover', title: '在线播放',
-          onclick: () => openRankPlayer(v),
-        },
-          // 只为前 20 条生成封面：每条要下载原片 + ffmpeg 抽帧，全量 1000 条会打爆磁盘/CPU
-          i < 20 ? el('img', {
-            src: mediaUrl(`/api/rank/videos/${encodeURIComponent(v.video_id)}/cover?region=${encodeURIComponent(S.rankRegion)}`),
-            loading: 'lazy', alt: '',
-            onerror: e => e.currentTarget.remove(),
-          }) : null,
-          el('span', { class: 'kt-cover-ph' }, icon('play', 11)),
-          el('em', { class: 'kt-dur', 'data-kd': 'dur' }, ''),
-        ),
-        el('span', { class: 'kt-info' },
-          el('a', {
-            class: 'kt-title', href: ktVideoUrl(v), target: '_blank', rel: 'noopener noreferrer',
-            title: v.video_title || '',
-          }, v.video_title || '（无标题）'),
-          el('span', { class: 'kt-sub' },
-            v.publish_date ? String(v.publish_date).slice(0, 10) : '',
-            v.ad ? ' · 广告' : '',
-            v.ai_video ? ' · AI' : ''),
-        ),
-      ),
-      el('span', { class: 'kt-creator' },
-        el('span', { class: 'kt-ava', style: { background: ktAvaColor(handle) } },
-          (handle || '?').slice(0, 1).toUpperCase()),
-        el('span', { class: 'kt-handle' }, handle ? `@${handle}` : '—'),
-      ),
-      el('span', { class: 'kt-num kt-strong' }, ktMoney(v.revenue, currency)),
-      el('span', { class: 'kt-num', 'data-kd': 'sales' }, '—'),
-      el('span', { class: 'kt-spark', 'data-kd': 'trend' }, '—'),
-      el('span', { class: 'kt-num' }, ktCount(v.views)),
-      el('span', { class: 'kt-num', 'data-kd': 'gpm' }, '—'),
-      el('span', { class: 'kt-num', 'data-kd': 'cpa' }, '—'),
-      el('span', { class: 'kt-acts' },
-        el('button', { class: 'kt-ico', type: 'button', title: '在线播放', onclick: () => openRankPlayer(v) }, icon('play', 13)),
-        el('button', { class: 'kt-ico', type: 'button', title: '下载原片', onclick: e => downloadRankVideo(v, e.currentTarget) }, icon('download', 13)),
-        el('button', { class: 'kt-ico kt-ico-save', type: 'button', title: '转存到素材库', onclick: e => saveRankVideo(v, e.currentTarget) }, '＋'),
-      ),
-    );
-  });
-  return el('div', { class: 'kt-table' }, head, ...rows);
-}
-
-async function loadVideos(append = false) {
-  S.loading = true;
-  if (!append) $('#view').replaceChildren(skeleton(8));
-
-  const p = new URLSearchParams({ space: S.space, limit: '60', offset: String(S.offset), sort: S.sort });
-  if (S.from || S.to) {
-    if (S.from) p.set('from', S.from);
-    if (S.to) p.set('to', S.to);
-  } else if (S.view === 'daily' && S.date) {
-    p.set('date', S.date);
-  }
-  if (S.q) p.set('q', S.q);
-  if (S.tag) p.set('tag', S.tag);
-  if (S.filter === 'new' || S.filter === 'picked') p.set('status', S.filter);
-  if (S.filter === 'notDownloaded') p.set('notDownloaded', '1');
-  if (S.filter === 'hasComments') p.set('hasComments', '1');
-  if (S.filter === 'starred') p.set('starred', '1');
-  if (S.filter === 'star4') p.set('minRating', '4');
-  if (S.filter === 'qcBad') p.set('qc', 'bad');
-  if (S.stage) p.set('stage', S.stage);
-
+async function downloadAiJob(job, btn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '下载中…';
   try {
-    const data = await api('/videos?' + p);
-    S.items = append ? [...S.items, ...data.items] : data.items;
-    S.dates = data.dates;
-    S.tags = data.tags;
-    S.total = data.total;
-    renderToolbar();
-    renderList();
+    const res = await fetch(mediaUrl(`/api/aivideo/jobs/${job.id}/file`));
+    if (!res.ok) throw new Error(`下载失败 (${res.status})`);
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `ai-${job.modelLabel}-${job.id.slice(0, 8)}.mp4`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 8000);
   } catch (e) {
-    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+    toast(e.message, 'err');
   } finally {
-    S.loading = false;
-  }
-}
-
-async function loadRequests() {
-  $('#view').replaceChildren(skeleton(4));
-  try {
-    const p = new URLSearchParams();
-    if (S.reqFilter !== 'all') p.set('status', S.reqFilter);
-    if (S.q) p.set('q', S.q);
-    const data = await api('/requests?' + p);
-    S.requests = data.items;
-    S.reqCounts = data.counts;
-    renderRequests();
-  } catch (e) {
-    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
-  }
-}
-
-async function loadRecords() {
-  $('#view').replaceChildren(skeleton(3));
-  try {
-    const data = await api('/downloads?limit=200');
-    renderRecords(data.items);
-  } catch (e) {
-    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
-  }
-}
-
-async function loadMembers() {
-  $('#view').replaceChildren(skeleton(2));
-  try {
-    const [data, st] = await Promise.all([
-      api('/users'),
-      api('/stats').catch(() => null),
-    ]);
-    S.members = data.items;
-    if (st) S.stats = st;
-    renderMembers();
-  } catch (e) {
-    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+    btn.disabled = false;
+    btn.textContent = label;
   }
 }
 
@@ -1452,12 +1341,12 @@ async function loadMembers() {
 async function loadSettings() {
   $('#view').replaceChildren(skeleton(2));
   try {
-    const [ai, notify, kd] = await Promise.all([
+    const [ai, notify, av] = await Promise.all([
       api('/settings/ai'),
       api('/settings/notify').catch(() => null),
-      api('/settings/kalodata').catch(() => null),
+      api('/settings/aivideo').catch(() => null),
     ]);
-    if (S.view === 'settings') renderSettings(ai, notify, kd);
+    if (S.view === 'settings') renderSettings(ai, notify, av);
   } catch (e) {
     $('#view').replaceChildren(emptyState({ icon: '!', title: '设置加载失败', message: e.message }));
   }
@@ -1503,7 +1392,7 @@ const aiPresetBy = url => AI_PRESETS.find(
   p => p.baseUrl && p.baseUrl === String(url || '').replace(/\/+$/, '')
 );
 
-function renderSettings(d, nd, kd) {
+function renderSettings(d, nd, av) {
   const view = $('#view');
   view.innerHTML = '';
   const canEdit = !!d.canEdit;
@@ -1689,11 +1578,102 @@ function renderSettings(d, nd, kd) {
   );
 
   view.append(panel('AI 脚本拆解', '各大厂商接口方案 · 模型 · 密钥，管理员统一管理', form));
+  if (av) view.append(renderAiVideoPanel(av));
   if (nd) view.append(renderNotifyPanel(nd));
-  if (kd) view.append(renderKalodataPanel(kd));
 }
 
 /* ---- 群通知面板（企业微信 / 飞书 / 钉钉 webhook） ---- */
+
+/* ---- AI 视频（grsai）设置面板 ---- */
+function renderAiVideoPanel(d) {
+  const canEdit = !!d.canEdit;
+  const src = d.sources || {};
+  const srcDot = key => el('i', {
+    class: 'src-dot' + (src[key] === 'db' ? ' on' : ''),
+    title: src[key] === 'db' ? '界面保存的值优先生效' : '当前用环境变量默认值',
+  });
+
+  const keyIn = el('input', {
+    type: 'password', autocomplete: 'new-password', disabled: !canEdit,
+    placeholder: d.hasKey ? `当前 ${d.apiKeyMasked}（留空 = 保持不变）` : 'sk-…（与 AI 拆解同一个 Key 可直接复用）',
+  });
+  const baseIn = el('input', { value: d.baseUrl || '', disabled: !canEdit, placeholder: 'https://grsai.dakka.com.cn' });
+  const modelSel = el('select', { disabled: !canEdit },
+    ...Object.entries(d.models || {}).map(([k, m]) => el('option', { value: k }, m.label)));
+  modelSel.value = d.defaultModel || 'wan-3.0';
+  const enabledCb = el('input', { type: 'checkbox', disabled: !canEdit });
+  enabledCb.checked = d.enabled !== false;
+
+  const chip = el('span', { class: 'pill' }, d.hasKey ? '已配置' : '未配置 Key');
+  const testBtn = el('button', {
+    class: 'btn btn-ghost', type: 'button', disabled: !canEdit || !d.hasKey,
+    onclick: async () => {
+      chip.className = 'pill wait';
+      chip.textContent = '测试中…';
+      try {
+        const r = await api('/settings/aivideo/test', { method: 'POST' });
+        if (r.ok) { chip.className = 'pill done'; chip.textContent = '连接正常'; }
+        else { chip.className = 'pill high'; chip.textContent = '失败：' + (r.reason || '未知'); }
+      } catch (e) { chip.className = 'pill high'; chip.textContent = e.message; }
+    },
+  }, '⚡ 测试连接');
+
+  const save = async () => {
+    const body = {
+      aivideo_base_url: baseIn.value.trim(),
+      aivideo_model: modelSel.value,
+      aivideo_enabled: !!enabledCb.checked,
+    };
+    if (keyIn.value.trim()) body.aivideo_api_key = keyIn.value.trim();
+    try {
+      await api('/settings/aivideo', { method: 'PUT', body });
+      toast('AI 视频设置已保存', 'ok');
+      loadSettings();
+    } catch (e) { toast(e.message, 'err', 6000); }
+  };
+
+  const clearKey = async () => {
+    try {
+      await api('/settings/aivideo', { method: 'PUT', body: { aivideo_api_key: '' } });
+      toast('已清除 Key', 'ok');
+      loadSettings();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+
+  const form = el('div', { class: 'setform' },
+    el('div', { class: 'field' },
+      el('label', {}, 'grsai API Key', srcDot('aivideo_api_key')),
+      el('div', { class: 'pw' }, keyIn),
+      el('p', { class: 'sethint' }, '在 grsai.com 控制台创建；不填则自动复用「AI 脚本拆解」里的 Key。'),
+    ),
+    el('div', { class: 'field' },
+      el('label', {}, '接口节点', srcDot('aivideo_base_url')),
+      baseIn,
+      el('p', { class: 'sethint' }, '国内节点 https://grsai.dakka.com.cn；海外部署可换 https://grsaiapi.com。'),
+    ),
+    el('div', { class: 'field' },
+      el('label', {}, '默认模型', srcDot('aivideo_model')),
+      modelSel,
+      el('p', { class: 'sethint' }, 'wan-3.0（首尾帧 + 参考视频/音频，最长 30s）/ minimax-h3（最长 15s）/ agnes-video-2.5（最长 12s，支持 2K）。'),
+    ),
+    el('label', { class: 'setcheck' },
+      enabledCb,
+      el('span', {}, '启用 AI 视频'),
+      el('em', {}, '关闭后「AI 视频」页只能看历史记录，不能提交新任务'),
+    ),
+    el('div', { class: 'sacts' },
+      canEdit ? el('button', { class: 'btn btn-primary', type: 'button', onclick: save }, '保存设置') : null,
+      canEdit ? testBtn : null,
+      chip,
+      canEdit && d.hasKey ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: clearKey }, '清除 Key') : null,
+    ),
+    !canEdit ? el('p', { class: 'sethint' }, '当前账号不是管理员，这里只读。') : null,
+    el('p', { class: 'sethint' }, '计费按视频秒数 × 分辨率，单条队列出片；费用由 grsai 账户扣减，本系统不额外收费。'),
+  );
+
+  return panel('AI 视频', 'grsai 统一视频接口 · wan-3.0 / minimax-h3 / agnes-video-2.5 · 单条队列', form);
+}
+
 function renderNotifyPanel(d) {
   const canEdit = !!d.canEdit;
   const src = d.sources || {};
@@ -1860,251 +1840,6 @@ function renderNotifyPanel(d) {
   );
 
   return panel('群通知', '企业微信 / 飞书 / 钉钉 · 素材入库与新评论推送', form);
-}
-
-/* ---- TikTok 视频榜单面板（Kalodata） ---- */
-const REGION_LABEL = {
-  US: '美国', GB: '英国', ID: '印尼', TH: '泰国', VN: '越南', MY: '马来西亚', PH: '菲律宾',
-  SG: '新加坡', JP: '日本', BR: '巴西', MX: '墨西哥', DE: '德国', ES: '西班牙', FR: '法国',
-  IT: '意大利', PL: '波兰', NL: '荷兰', BE: '比利时', CZ: '捷克', AT: '奥地利', GR: '希腊',
-  PT: '葡萄牙', HU: '匈牙利', IE: '爱尔兰',
-};
-
-function renderKalodataPanel(d) {
-  const canEdit = !!d.canEdit;
-  const src = d.sources || {};
-  const srcDot = key => el('i', {
-    class: 'src-dot' + (src[key] === 'db' ? ' on' : ''),
-    title: src[key] === 'db' ? '正在用管理员设置值' : '环境变量默认值',
-  });
-
-  const apiKey = el('input', {
-    type: 'password', autocomplete: 'new-password', disabled: !canEdit,
-    placeholder: d.apiKeyMasked ? `当前 ${d.apiKeyMasked}（留空 = 保持不变）` : 'Kalodata Open Center 里生成的一次性 Key',
-  });
-  const eye = el('button', {
-    class: 'pw-eye', type: 'button',
-    onclick: e => {
-      e.preventDefault();
-      apiKey.type = apiKey.type === 'password' ? 'text' : 'password';
-      eye.textContent = apiKey.type === 'password' ? '显示' : '隐藏';
-    },
-  }, '显示');
-
-  const regionSel = el('select', { disabled: !canEdit },
-    ...(d.regions || []).map(code => el('option', { value: code }, `${REGION_LABEL[code] || code}（${code}）`)));
-  regionSel.value = d.region || 'US';
-
-  const curSel = el('select', { disabled: !canEdit },
-    ...(d.currencies || ['USD']).map(c => el('option', { value: c }, c)));
-  curSel.value = d.currency || 'USD';
-
-  const langSel = el('select', { disabled: !canEdit },
-    el('option', { value: 'zh-CN' }, '中文（zh-CN）'),
-    el('option', { value: 'en-US' }, 'English（en-US）'));
-  langSel.value = d.language || 'zh-CN';
-
-  const daysIn = el('input', { type: 'number', min: '1', max: '30', step: '1', value: String(d.days || 15), disabled: !canEdit });
-
-  const refreshOpts = [...new Set([15, 30, 60, 120, 180, 360, 720, 1440, Number(d.refreshMinutes) || 60])].sort((a, b) => a - b);
-  const refreshSel = el('select', { disabled: !canEdit },
-    ...refreshOpts.map(m => el('option', { value: String(m) }, m < 60 ? `${m} 分钟` : `${m / 60} 小时`)));
-  refreshSel.value = String(d.refreshMinutes || 60);
-
-  const catList = el('datalist', { id: 'kaloCatList' });
-  const catRows = el('div', { class: 'kt-cats' });
-  const catInputs = [];
-  const addCat = (c = { name: '', id: '' }, meta = null) => {
-    const nameEl = el('input', { class: 'kt-cat-name', value: c.name || '', maxlength: '20', placeholder: '类目名', disabled: !canEdit });
-    const idEl = el('input', { class: 'kt-cat-id', value: c.id || '', list: 'kaloCatList', placeholder: '类目 ID（可自动识别）', disabled: !canEdit });
-    const info = el('span', { class: 'kt-cat-meta' },
-      meta?.error ? '异常' : meta?.fetchedAt ? `${meta.count || 0} 条` : '未拉取');
-    const row = el('div', { class: 'kt-cat-row' }, nameEl, idEl, info,
-      canEdit
-        ? el('button', {
-            class: 'kt-x', type: 'button', title: '移除该类目',
-            onclick: () => {
-              const i = catInputs.findIndex(x => x.row === row);
-              if (i >= 0) catInputs.splice(i, 1);
-              row.remove();
-            },
-          }, '×')
-        : null);
-    catInputs.push({ row, nameEl, idEl, info });
-    catRows.append(row);
-  };
-  (d.categoriesState || []).forEach(c => addCat(c, c));
-  if (!catInputs.length) addCat();
-
-  const chip = el('span', { class: 'pill' }, d.apiKeyMasked ? `Key ${d.apiKeyMasked}` : '未配 Key');
-  const lastChip = el('span', { class: 'pill' }, d.lastRunAt ? `上次刷新 ${timeAgo(d.lastRunAt)}` : '尚未刷新');
-
-  const resolverUrl = el('input', {
-    value: d.resolverUrl || '', disabled: !canEdit,
-    placeholder: 'http://192.168.1.10:9000/resolve?url={url}',
-  });
-  const resolverKey = el('input', {
-    type: 'password', autocomplete: 'new-password', disabled: !canEdit,
-    placeholder: d.hasResolverKey ? `当前 ${d.resolverKeyMasked}（留空 = 保持不变）` : '解析接口需要鉴权时才填',
-  });
-  const downloadProxy = el('input', {
-    value: d.downloadProxy || '', disabled: !canEdit,
-    placeholder: 'http://192.168.1.10:7890（yt-dlp 用）',
-  });
-  const dl = d.download || {};
-  const dlChip = el('span', { class: 'pill ' + (dl.ready ? 'done' : 'high') },
-    dl.ready
-      ? (dl.kalodata ? '下载通道：Kalodata 直连'
-        : dl.resolver ? '下载通道：解析接口'
-        : '下载通道：yt-dlp' + (dl.proxy ? ' + 代理' : ''))
-      : '下载通道：未配置');
-
-  const flash = (node, cls, text) => {
-    node.className = 'pill ' + cls;
-    node.textContent = text;
-  };
-
-  const resolve = async () => {
-    flash(chip, '', '识别类目中…');
-    try {
-      const res = await api('/rank/categories/resolve', { method: 'POST' });
-      catList.replaceChildren(...(res.candidates || []).map(c => el('option', { value: c.id }, `${c.name}（${c.id}）`)));
-      const byName = new Map((res.matches || []).map(m => [m.name, m]));
-      for (const it of catInputs) {
-        const m = byName.get(it.nameEl.value.trim());
-        if (m?.id) it.idEl.value = m.id;
-      }
-      const miss = (res.matches || []).filter(m => !m.id).map(m => m.name);
-      if (miss.length) flash(chip, 'high', `已识别 ${res.matches.length - miss.length} 个；${miss.join('、')} 未匹配，请手填 ID`);
-      else flash(chip, 'done', `识别成功：${res.matches.map(m => m.matchedName || m.id).join('、')}`);
-    } catch (e) { flash(chip, 'high', e.message); }
-  };
-
-  const test = async () => {
-    flash(chip, '', '测试中…');
-    try {
-      const r = await api('/settings/kalodata/test', { method: 'POST' });
-      if (r.ok) flash(chip, 'done', `连通正常 · ${r.ms}ms${r.count ? ` · 返回 ${r.count} 条` : ''}`);
-      else flash(chip, 'high', r.error || '连接失败');
-    } catch (e) { flash(chip, 'high', e.message); }
-  };
-
-  const save = async () => {
-    const cats = catInputs
-      .map(it => ({ name: it.nameEl.value.trim(), id: it.idEl.value.trim() }))
-      .filter(c => c.name);
-    const body = {
-      kalodata_region: regionSel.value,
-      kalodata_currency: curSel.value,
-      kalodata_language: langSel.value,
-      kalodata_days: String(Math.min(30, Math.max(1, Number(daysIn.value) || 15))),
-      kalodata_refresh_minutes: refreshSel.value,
-      kalodata_categories: cats,
-      kalodata_resolver_url: resolverUrl.value.trim(),
-      kalodata_download_proxy: downloadProxy.value.trim(),
-    };
-    if (apiKey.value.trim()) body.kalodata_api_key = apiKey.value.trim();
-    if (resolverKey.value.trim()) body.kalodata_resolver_key = resolverKey.value.trim();
-    try {
-      await api('/settings/kalodata', { method: 'PUT', body });
-      toast('已保存，后台会按新配置刷新榜单');
-      apiKey.value = '';
-      loadSettings();
-    } catch (e) { toast(e.message, 'err'); }
-  };
-
-  const clearKey = async () => {
-    if (!await confirmDialog({
-      title: '清除 Kalodata API Key',
-      message: '清除后榜单会停止刷新（不会回退到环境变量），直到重新填写 Key。',
-      confirmText: '清除', danger: true,
-    })) return;
-    try {
-      await api('/settings/kalodata', { method: 'PUT', body: { kalodata_api_key: null } });
-      toast('已清除 API Key');
-      loadSettings();
-    } catch (e) { toast(e.message, 'err'); }
-  };
-
-  const form = el('div', { class: 'setform' },
-    el('div', { class: 'setstat' },
-      el('span', { class: 'mini-lbl' }, '榜单状态'),
-      chip,
-      lastChip,
-      dlChip,
-      el('span', { style: { flex: 1 } }),
-      canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: test }, '⚡ 测试连接') : null,
-    ),
-    el('div', { class: 'field-row' },
-      el('div', { class: 'field' },
-        el('label', {}, 'API Key', srcDot('kalodata_api_key')),
-        el('div', { class: 'pw-wrap' }, apiKey, eye),
-        el('p', { class: 'sethint' }, 'Kalodata Open Center → Account 生成；只存本机数据库、不回传浏览器。留空保存 = 保持不变。'),
-      ),
-      el('div', { class: 'field' },
-        el('label', {}, '市场（region）', srcDot('kalodata_region')),
-        regionSel,
-        el('p', { class: 'sethint' }, '这里是默认站点，定时任务按它刷新；榜单页所有成员都可以临时切换站点。'),
-      ),
-    ),
-    el('div', { class: 'field-row' },
-      el('div', { class: 'field' },
-        el('label', {}, '币种', srcDot('kalodata_currency')),
-        curSel),
-      el('div', { class: 'field' },
-        el('label', {}, '返回语言', srcDot('kalodata_language')),
-        langSel),
-    ),
-    el('div', { class: 'field-row' },
-      el('div', { class: 'field' },
-        el('label', {}, '统计天数（过去 N 天）', srcDot('kalodata_days')),
-        daysIn,
-        el('p', { class: 'sethint' }, 'Kalodata 单次最多 30 天；你要求的「过去 15 天」填 15 即可。'),
-      ),
-      el('div', { class: 'field' },
-        el('label', {}, '定时刷新间隔', srcDot('kalodata_refresh_minutes')),
-        refreshSel,
-        el('p', { class: 'sethint' }, '后台按这个间隔自动拉取（最短 15 分钟），页面没有手动刷新按钮，避免反复刷消耗 API 额度。'),
-      ),
-    ),
-    el('div', { class: 'field' },
-      el('label', {}, '榜单类目', srcDot('kalodata_categories')),
-      catRows,
-      catList,
-      el('div', { class: 'kt-cat-acts' },
-        canEdit ? el('button', { class: 'btn btn-ghost sm', onclick: resolve }, '🪄 自动识别类目' ) : null,
-        canEdit && catInputs.length < 8 ? el('button', { class: 'btn btn-ghost sm', onclick: () => addCat() }, '+ 添加类目') : null,
-      ),
-      el('p', { class: 'sethint' }, '点「自动识别」会从 Kalodata 的「手机与数码」类目树里按名称匹配 ID；匹配不准就直接改 ID，输入框会列出候选类目。'),
-    ),
-    el('div', { class: 'field' },
-      el('label', {}, '视频下载通道（解析接口）', srcDot('kalodata_resolver_url')),
-      resolverUrl,
-      el('p', { class: 'sethint' },
-        '默认走 Kalodata 视频 CDN（有 API Key 即可，境内可直连），这里只在兜底时使用：填一个自建解析服务，{url} 会替换成编码后的原视频链接；返回 JSON 里 data.play / data.url / play / url 任一字段即可。'),
-    ),
-    el('div', { class: 'field-row' },
-      el('div', { class: 'field' },
-        el('label', {}, '解析接口 Key（可选）', srcDot('kalodata_resolver_key')),
-        resolverKey,
-        el('p', { class: 'sethint' }, '会同时以 X-API-Key 和 Authorization: Bearer 发送；不需要鉴权就留空。'),
-      ),
-      el('div', { class: 'field' },
-        el('label', {}, 'yt-dlp 下载代理（可选）', srcDot('kalodata_download_proxy')),
-        downloadProxy,
-        el('p', { class: 'sethint' }, '镜像里装了 yt-dlp 时生效，例如 http://192.168.1.10:7890；没有 yt-dlp 时忽略。'),
-      ),
-    ),
-    el('div', { class: 'sacts' },
-      canEdit ? el('button', { class: 'btn btn-primary', onclick: save }, '保存设置') : null,
-      canEdit && d.apiKeyMasked ? el('button', { class: 'btn btn-ghost', onclick: clearKey }, '清除 Key') : null,
-    ),
-    !canEdit ? el('p', { class: 'sethint' }, '当前账号不是管理员，这里只读。') : null,
-    el('p', { class: 'sethint' },
-      '规则：环境变量 KALODATA_* 是出厂默认，这里保存过的项优先生效。首页只读缓存，不会因为打开页面就消耗 API 额度。'),
-  );
-
-  return panel('TikTok 视频榜单', 'Kalodata OpenAPI · 过去 15 天热销视频 · 定时刷新', form);
 }
 
 /* ========================= 脚本库（AI 拆解） ========================= */

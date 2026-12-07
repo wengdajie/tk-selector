@@ -148,109 +148,51 @@ await listenSafe(mock);
 const aiPort = mock.address().port;
 console.log(`假中转站 127.0.0.1:${aiPort}\n`);
 
-/* ---------------- 1.5 假的 Kalodata OpenAPI ---------------- */
-const KALO_KEY = 'kalo-test-key';
-const kaloCalls = [];
-const kaloMock = http.createServer((req, res) => {
-  if (req.url === '/__probe') { res.writeHead(200); return res.end('ok'); }
+/* ---------------- 1.5 假的 grsai 视频接口 ---------------- */
+const AIV_KEY = 'aiv-test-key';
+const aivCalls = [];
+const aivPollCount = new Map();
+const aivSample = path.join(tmp, 'ai-sample.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=360x640:rate=24',
+  '-t', '1.2', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', aivSample]);
+const AIV_BYTES = fs.readFileSync(aivSample);
+const aivMock = http.createServer((req, res) => {
   let buf = '';
   req.on('data', c => { buf += c; });
   req.on('end', () => {
     let body = {};
     try { body = JSON.parse(buf || '{}'); } catch { /* ignore */ }
-    const key = req.headers['secret-key'] || '';
-    const reply = (status, obj) => {
-      res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(obj));
-    };
-    if (key !== KALO_KEY) return reply(401, { success: false, message: 'invalid key', code: 'AUTH' });
-
-    if (req.url.endsWith('/video/rank')) {
-      kaloCalls.push({ type: 'video', body, at: Date.now() });
-      const reg = body.region || 'US';
-      const cat = body.category_ids?.[0] || '';
-      const page = Number(body.page_number) || 1;
-      const size = Number(body.page_size) || 10;
-      const n = page <= 2 ? size : 0;   // 每个类目 2 页数据，第 3 页空
-      const data = Array.from({ length: n }, (_, i) => ({
-        video_id: `v-${reg}-${cat}-${page}-${i}`,
-        video_title: `热销视频 ${reg}/${cat} p${page}-${i}`,
-        belonged_creator_handle: `creator${i}`,
-        revenue: 1234.5 - i,
-        views: 250000 + i,
-        digg_count: 15000,
-        revenue_growth_rate: 15.5,
-        ad: 0,
-        publish_date: '2026/11/20 10:00:00',
-      }));
-      return reply(200, { success: true, data });
+    const reply = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.url.startsWith('/v1/api/generate')) {
+      if ((req.headers.authorization || '') !== `Bearer ${AIV_KEY}`) return reply(401, { error: 'invalid key' });
+      const id = `av-${aivCalls.filter(c => c.type === 'generate').length + 1}-${Date.now()}`;
+      aivCalls.push({ type: 'generate', id, body, at: Date.now() });
+      return reply(200, { id, status: 'running' });
     }
-    if (req.url.endsWith('/video/url')) {
-      kaloCalls.push({ type: 'url', body, at: Date.now() });
+    if (req.url.startsWith('/v1/api/result')) {
+      const id = new URL(req.url, 'http://x').searchParams.get('id') || '';
+      if (!id.startsWith('av-')) return reply(200, { id, status: 'running', progress: 10 });
+      const n = (aivPollCount.get(id) || 0) + 1;
+      aivPollCount.set(id, n);
+      if (n < 2) return reply(200, { id, status: 'running', progress: 45 });
       return reply(200, {
-        success: true,
-        data: {
-          video_id: body.video_id,
-          video_url: `http://127.0.0.1:${dlMock.address().port}/video.mp4`,
-          expires_at: Date.now() + 600000,
-        },
+        id, status: 'succeeded',
+        results: [{ url: `http://127.0.0.1:${aivMock.address().port}/out.mp4` }],
+        usage: { credits: 2000 },
       });
     }
-    if (req.url.endsWith('/video/detail')) {
-      kaloCalls.push({ type: 'detail', body, at: Date.now() });
-      return reply(200, {
-        success: true,
-        data: {
-          video_id: body.video_id,
-          video_title: '详情视频',
-          duration: 43.9,
-          sales_volumn: 490,
-          video_gpm: 23.36,
-          ad_cpa: 38.18,
-          revenue_trend: [0, 0, 3240, 9558, 7614, 10530, 18630, 11340, 5670, 9396, 3402],
-        },
-      });
+    if (req.url.startsWith('/out.mp4')) {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': AIV_BYTES.length });
+      return res.end(AIV_BYTES);
     }
-    if (req.url.endsWith('/category/rank')) {
-      kaloCalls.push({ type: 'category', body, at: Date.now() });
-      return reply(200, {
-        success: true,
-        data: [
-          { category_id: '600001', category_name: '手机壳' },
-          { category_id: '600002', category_name: '屏幕保护膜' },
-          { category_id: '600003', category_name: '皮肤' },
-          { category_id: '600004', category_name: '充电器' },
-        ],
-      });
-    }
-    reply(404, { success: false, message: 'not found' });
+    res.writeHead(404); res.end('');
   });
 });
-await listenSafe(kaloMock);
-const kaloPort = kaloMock.address().port;
-console.log(`假 Kalodata 127.0.0.1:${kaloPort}\n`);
-
-/* ---------------- 1.6 假的视频解析接口 + 视频文件 ---------------- */
-const dlSample = path.join(tmp, 'dl-sample.mp4');
-execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
-  '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24',
-  '-t', '1.5', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', dlSample]);
-const DL_BYTES = fs.readFileSync(dlSample);
-const dlMock = http.createServer((req, res) => {
-  if (req.url === '/__probe') { res.writeHead(200); return res.end('ok'); }
-  if (req.url.startsWith('/resolve')) {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ data: { play: `http://127.0.0.1:${dlMock.address().port}/video.mp4` } }));
-  }
-  if (req.url.startsWith('/video.mp4')) {
-    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': DL_BYTES.length });
-    return res.end(DL_BYTES);
-  }
-  res.writeHead(404); res.end('');
-});
-await listenSafe(dlMock);
-const dlPort = dlMock.address().port;
-console.log(`假解析接口 127.0.0.1:${dlPort}\n`);
+await listenSafe(aivMock);
+const aivPort = aivMock.address().port;
+const AIV_HOST = `http://127.0.0.1:${aivPort}/`;
+console.log(`假 grsai 127.0.0.1:${aivPort}\n`);
 
 /* ---------------- 2. 素材 + 服务 ---------------- */
 const sample = path.join(tmp, 'sample.mp4');
@@ -275,14 +217,9 @@ const env = {
   AI_FRAMES: '4',
   AI_TIMEOUT_MS: '300000',
   PROXY_TIMEOUT_MS: '6000',
-  KALODATA_BASE_URL: `http://127.0.0.1:${kaloPort}`,
-  KALODATA_API_KEY: '',
-  KALODATA_DAYS: '15',
-  KALODATA_REFRESH_MINUTES: '60',
-  KALODATA_PAGE_SIZE: '2',     // 测试用：每页 2 条，便于验证多页翻取
-  KALODATA_MAX_PAGES: '3',
-  KALODATA_RESOLVER_URL: `http://127.0.0.1:${dlPort}/resolve?url={url}`,
-  KALODATA_DOWNLOAD_PROXY: '',   // v1.9.0 默认放宽到 5 分钟（慢模型拆解不再 120s 超时）
+  AIVIDEO_BASE_URL: AIV_HOST.replace(/\/+$/, ''),
+  AIVIDEO_API_KEY: '',
+  AIVIDEO_POLL_MS: '5000',
 };
 fs.mkdirSync(path.join(tmp, 'data'), { recursive: true });
 fs.mkdirSync(path.join(tmp, 'watch'), { recursive: true });
@@ -299,7 +236,7 @@ const spawnServer = () => {
   return s;
 };
 const stop = () => { try { srv?.kill(); } catch { /* ignore */ } mock.close(); extraClosers.forEach(fn => { try { fn(); } catch { /* ignore */ } }); };
-const extraClosers = [() => kaloMock.close(), () => dlMock.close()];   // 通知 webhook 收集器、假 Kalodata / 解析接口，结束时一并关掉
+const extraClosers = [() => aivMock.close()];   // 通知 webhook 收集器、假 grsai，结束时一并关掉
 
 const waitReady = async (cycles = 80) => {
   for (let i = 0; i < cycles; i++) {
@@ -864,163 +801,104 @@ if (zipEntries.length === 2) {
   ok(JSON.stringify(extracted) === JSON.stringify([hashA, hashB].sort()), '原片完整性：ZIP 解出的字节 == 上传字节');
 }
 
-/* ---- v1.14.0 TikTok 视频榜单（Kalodata） ---- */
-console.log('\n== v1.14.0 TikTok 视频榜单（Kalodata） ==');
-const kdInit = await call('/settings/kalodata', { uid });
-ok(kdInit.status === 200 && kdInit.data.canEdit === true, '管理员可读榜单设置');
-const kdDeny = await call('/settings/kalodata', { method: 'PUT', uid: opUid, body: { kalodata_days: '15' } });
-ok(kdDeny.status === 403, '非管理员改榜单设置被拒', String(kdDeny.status));
-const kdNoKey = await call('/rank/videos', { uid });
-ok(kdNoKey.status === 200 && kdNoKey.data.configured === false, '未配 Key 时首页返回未配置状态');
+/* ---------------- v1.19.0 AI 视频（grsai 单条队列） ---------------- */
+console.log('\n== v1.19.0 AI 视频 ==');
+const avInit = await call('/settings/aivideo', { uid });
+ok(avInit.status === 200 && avInit.data.models && Object.keys(avInit.data.models).length === 3,
+  '三个视频模型就绪');
+ok(['wan-3.0', 'minimax-h3', 'agnes-video-2.5'].every(k => k in avInit.data.models),
+  '模型 ID 与 grsai 一致（wan-3.0 / minimax-h3 / agnes-video-2.5）');
+const avDeny = await call('/settings/aivideo', { method: 'PUT', uid: opUid, body: { aivideo_model: 'wan-3.0' } });
+ok(avDeny.status === 403, '非管理员改 AI 视频设置被拒', String(avDeny.status));
+await call('/settings/aivideo', { method: 'PUT', uid, body: { aivideo_api_key: '' } });   // 显式清空（否则回退 AI Key）
+const avNoKey = await call('/aivideo/jobs', { method: 'POST', uid, body: { model: 'wan-3.0', prompt: '未配置' } });
+ok(avNoKey.status === 400, '未配 Key 时提交给出明确提示', String(avNoKey.status));
 
-const kdSave = await call('/settings/kalodata', {
-  method: 'PUT', uid, body: {
-    kalodata_api_key: KALO_KEY,
-    kalodata_region: 'US',
-    kalodata_currency: 'USD',
-    kalodata_language: 'zh-CN',
-    kalodata_days: '15',
-    kalodata_refresh_minutes: '60',
-    kalodata_categories: [
-      { name: '保护壳', id: '600001' },
-      { name: '屏幕保护膜', id: '600002' },
-      { name: '皮肤', id: '600003' },
-    ],
-  },
+const avSave = await call('/settings/aivideo', {
+  method: 'PUT', uid,
+  body: { aivideo_api_key: AIV_KEY, aivideo_model: 'wan-3.0' },
 });
-ok(kdSave.status === 200 && kdSave.data.saved.includes('kalodata_categories'), '保存榜单配置');
-ok(!!kdSave.data.apiKeyMasked && !JSON.stringify(kdSave.data).includes(KALO_KEY), 'API Key 只回打码形态，不回传明文');
+ok(avSave.status === 200 && avSave.data.hasKey === true, '保存 AI 视频 Key');
+ok(!JSON.stringify(avSave.data).includes(AIV_KEY), 'Key 只回打码形态，不回传明文');
+const avTest = await call('/settings/aivideo/test', { method: 'POST', uid });
+ok(avTest.status === 200 && avTest.data.ok === true, '测试连接成功');
 
-// 保存后后台会预热一次；轮询等它完成
-let kdSnap = null;
-for (let i = 0; i < 40; i++) {
-  const r = await call('/rank/videos', { uid });
-  kdSnap = r.data;
-  if (kdSnap.ready && !kdSnap.refreshing) break;
-  await sleep(300);
-}
-ok(kdSnap?.ready === true, '榜单缓存拉取成功');
-ok(kdSnap?.download?.ready === true, '榜单快照带下载通道状态（前端据此选播放器）');
-ok(kdSnap?.days === 15, '统计窗口为过去 15 天', String(kdSnap?.days));
-const kdSpan = (new Date(kdSnap.to) - new Date(kdSnap.from)) / 86400000;
-ok(kdSpan === 14, '日期范围覆盖 15 个自然日（首尾差 14 天）', `${kdSnap.from}~${kdSnap.to}`);
-ok(kdSnap.categories.length === 3 && kdSnap.categories.every(c => c.items.length === 4), '三个类目各翻页取到 4 条');
-ok(String(kdSnap.categories[0].items[0].video_title).includes('600001'), '类目分别请求，不会混成一个总榜');
+// 参考素材上传（首帧图片）
+const framePng = path.join(tmp, 'ai-frame.png');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'color=c=0x2255cc:s=320x240', '-frames:v', '1', framePng]);
+const upFd = new FormData();
+upFd.append('file', new Blob([fs.readFileSync(framePng)], { type: 'image/png' }), 'frame.png');
+const upRes = await fetch(`${BASE}/api/aivideo/upload?kind=image`, {
+  method: 'POST', headers: { 'x-user-id': uid }, body: upFd,
+});
+const upJson = await upRes.json();
+ok(upRes.status === 200 && !!upJson.name, '参考图上传成功');
+const upBad = await fetch(`${BASE}/api/aivideo/upload?kind=video`, {
+  method: 'POST', headers: { 'x-user-id': uid },
+  body: (() => { const f = new FormData(); f.append('file', new Blob([Buffer.from('x')], { type: 'text/plain' }), 'x.txt'); return f; })(),
+});
+ok(upBad.status === 400, '类型不符的上传被拒', String(upBad.status));
 
-const vCalls = kaloCalls.filter(c => c.type === 'video');
-ok(vCalls.length >= 9, '每个类目都翻页取数', String(vCalls.length));
-ok(vCalls.some(c => c.body.page_number === 2), '会继续翻第 2 页');
-ok(vCalls.some(c => c.body.page_number === 3), '第 3 页为空才停止');
-const kdLast = vCalls.filter(c => c.body.page_number === 1).slice(-3);
-ok(kdLast.length === 3, '三个类目各有一页请求');
-ok(kdLast.every(c => c.body.date_range === `${kdSnap.from}~${kdSnap.to}`), '请求日期范围与展示一致（yyyy-MM-dd~yyyy-MM-dd）');
-ok(JSON.stringify(kdLast.map(c => c.body.category_ids?.[0])) === JSON.stringify(['600001', '600002', '600003']), '请求带对三个类目 ID', JSON.stringify(kdLast.map(c => c.body.category_ids)));
-ok(kdLast.every(c => c.body.sort_field?.field === 'revenue' && c.body.sort_field?.type === 'DESC'), '默认按成交金额降序');
-ok(kdLast.every(c => c.body.region === 'US' && c.body.currency === 'USD' && c.body.page_size === 2), 'region / 币种 / 每页条数传参正确');
-ok(kdSnap.pageSize === 2 && kdSnap.maxPages === 3, '快照带分页上限（线上默认 100 × 10 页）');
-
-/* ---- 站点切换 ---- */
-const gbFirst = await call('/rank/videos?region=GB', { uid });
-ok(gbFirst.status === 200 && gbFirst.data.region === 'GB', '可以按站点读取（?region=GB）');
-let gbSnap = gbFirst.data;
-for (let i = 0; i < 40 && !(gbSnap.ready && !gbSnap.refreshing); i++) {
-  await sleep(300);
-  gbSnap = (await call('/rank/videos?region=GB', { uid })).data;
-}
-ok(gbSnap.ready && gbSnap.categories[0].items[0].video_id.startsWith('v-GB-'), '切换站点后单独缓存，不与 US 混');
-const usAgain = await call('/rank/videos?region=US', { uid });
-ok(usAgain.data.categories[0].items[0].video_id.startsWith('v-US-'), '切回 US 仍是 US 数据');
-
-const kdResolve = await call('/rank/categories/resolve', { method: 'POST', uid });
-ok(kdResolve.status === 200, '类目自动识别可用', String(kdResolve.status));
-ok(kdResolve.data.matches?.find(m => m.name === '保护壳')?.id === '600001', '识别出保护壳类目 ID');
-ok(kdResolve.data.matches?.find(m => m.name === '屏幕保护膜')?.id === '600002', '识别出屏幕保护膜类目 ID');
-ok(kdResolve.data.matches?.find(m => m.name === '皮肤')?.id === '600003', '识别出皮肤类目 ID');
-
-const kdTest = await call('/settings/kalodata/test', { method: 'POST', uid });
-ok(kdTest.status === 200 && kdTest.data.ok === true, '测试连接成功');
-
-/* ---- 下载 / 转存 ---- */
-const kdNow = await call('/settings/kalodata', { uid });
-ok(kdNow.data.download?.ready === true && kdNow.data.download?.kalodata === true,
-  '有 Kalodata Key 即下载通道就绪（默认走 Kalodata CDN）');
-ok(fs.readFileSync(path.join(root, 'server', 'lib', 'tiktokdl.js'), 'utf8').includes('ttlMs = 7 * 24 * 3600 * 1000'),
-  '封面缓存 7 天，减少重复下载与计费');
-const dlItem = kdSnap.categories[0].items[0];
-const dlItem2 = kdSnap.categories[0].items[1];
-const detailRes = await call('/rank/details', {
+// 提交两条：验证单条队列（第二条排队）
+const aj1 = await call('/aivideo/jobs', {
   method: 'POST', uid,
-  body: { ids: [dlItem.video_id, 'not-in-cache'] },
-});
-ok(detailRes.status === 200 && detailRes.data.items?.[dlItem.video_id]?.sales_volumn === 490,
-  '详情补全销量 / GPM / 逐日趋势');
-ok(!detailRes.data.items?.['not-in-cache'], '不在榜单里的 video_id 不会触发详情请求');
-const shaOf = b => crypto.createHash('sha256').update(b).digest('hex');
-const dlRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/download?t=${encodeURIComponent(mediaToken)}`);
-const dlBuf = Buffer.from(await dlRes.arrayBuffer());
-ok(dlRes.status === 200 && shaOf(dlBuf) === shaOf(DL_BYTES),
-  '一键下载返回完整原片字节', `HTTP ${dlRes.status} ${dlBuf.length}`);
-ok(dlRes.headers.get('x-download-via') === 'resolver', '配置了解析接口时下载优先走解析接口（不消耗 Kalodata 积分）');
-
-const playRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/play?t=${encodeURIComponent(mediaToken)}`);
-const playBuf = Buffer.from(await playRes.arrayBuffer());
-ok(playRes.status === 200 && shaOf(playBuf) === shaOf(DL_BYTES), '在线播放返回完整原片');
-ok((playRes.headers.get('content-type') || '').includes('video/mp4'), '播放响应是 video/mp4');
-
-const coverRes = await fetch(`${BASE}/api/rank/videos/${dlItem.video_id}/cover?t=${encodeURIComponent(mediaToken)}`);
-ok(coverRes.status === 200 && (coverRes.headers.get('content-type') || '').includes('image'),
-  '封面从视频首帧生成');
-
-const saveRes = await call(`/rank/videos/${dlItem.video_id}/save`, { method: 'POST', uid });
-ok(saveRes.status === 200 && saveRes.data.ok && saveRes.data.video?.space === 'library',
-  '转存到素材库成功', JSON.stringify(saveRes.data).slice(0, 120));
-ok(saveRes.data.video?.source === 'rank', '转存来源标记为 rank');
-
-// 错误 Key：刷新失败，但必须保留上一次成功数据
-await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: 'bad-key' } });
-let kdBad = null;
-for (let i = 0; i < 30; i++) {
-  const r = await call('/rank/videos', { uid });
-  kdBad = r.data;
-  if (!kdBad.refreshing && kdBad.categories[0]?.error) break;
-  await sleep(300);
-}
-ok(!!kdBad?.categories[0]?.error, 'Key 无效时记录错误', kdBad?.categories[0]?.error || '');
-ok(kdBad?.categories[0]?.items.length === 4, '刷新失败仍保留上一次成功数据');
-await call('/settings/kalodata', { method: 'PUT', uid, body: { kalodata_api_key: KALO_KEY } });
-
-// Key / 解析接口 / yt-dlp 全都没有时，下载必须明确报 501，而不是假装成功
-await call('/settings/kalodata', {
-  method: 'PUT', uid,
-  body: { kalodata_api_key: '', kalodata_resolver_url: '' },
-});
-const noChannel = await call(`/rank/videos/${dlItem2.video_id}/download`, { uid });
-ok(noChannel.status === 501, '没有任何下载通道时明确报 501', String(noChannel.status));
-const noPlay = await call(`/rank/videos/${dlItem2.video_id}/play`, { uid });
-ok(noPlay.status === 501, '没有任何通道时在线播放明确报 501', String(noPlay.status));
-await call('/settings/kalodata', {
-  method: 'PUT', uid,
   body: {
-    kalodata_api_key: KALO_KEY,
-    kalodata_resolver_url: `http://127.0.0.1:${dlPort}/resolve?url={url}`,
+    model: 'wan-3.0', prompt: '竖屏咖啡广告，暖色晨光，无字幕',
+    resolution: '480p', duration: 5, aspectRatio: '9:16', firstFrame: upJson.name,
   },
 });
+ok(aj1.status === 200 && ['queued', 'running'].includes(aj1.data.job.status), '提交第一条任务');
+const aj2 = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: { model: 'minimax-h3', prompt: '第二条：测试单条队列', resolution: '480p', duration: 5 },
+});
+ok(aj2.status === 200 && (aj2.data.queue.busy === true || aj2.data.queue.queued >= 1),
+  '第二条进入排队（单条队列，不会并发提交）', JSON.stringify(aj2.data.queue));
 
-const appjsKd = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');
-const htmlKd = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
-ok(appjsKd.includes('loadRank') && appjsKd.includes('renderRankView')
-  && appjsKd.includes('downloadRankVideo') && appjsKd.includes('saveRankVideo'),
-  '榜单独立视图 + 下载/转存入口已接入');
-ok(appjsKd.includes('hydrateRankDetails') && appjsKd.includes('openRankPlayer')
-  && appjsKd.includes('/rank/details'),
-  '详情补全 + 在线播放器已接入');
-ok(htmlKd.includes('data-view="rank"'), '左侧导航与手机底栏有 TikTok 榜单入口');
-ok(!appjsKd.includes('dashSection(\'TikTok 视频榜单\''), '首页不再展示榜单（已改为独立入口）');
-const cssKd = fs.readFileSync(path.join(root, 'public', 'css', 'app.css'), 'utf8');
-ok(appjsKd.includes("' kt-top'") && cssKd.includes('.kt-no.kt-top'),
-  '前三名徽标用专属类名，避免撞上全局 .top 顶部栏（否则标题会被玻璃层盖住）');
-ok(cssKd.includes('.kt-cover') && cssKd.includes('.kt-spark') && cssKd.includes('.kt-player-video'),
-  '封面 / 趋势图 / 播放器样式已就位');
+// 排队中的任务可以取消
+const aj2Id = aj2.data.job.id;
+const cancel2 = await call(`/aivideo/jobs/${aj2Id}/cancel`, { method: 'POST', uid });
+ok(cancel2.status === 200 && ['canceled', 'succeeded', 'running'].includes(cancel2.data.job.status),
+  '排队任务可取消', cancel2.data.job.status);
+
+// 等待第一条完成（轮询 5s × 2）
+let avJob = null;
+for (let i = 0; i < 40; i++) {
+  const r = await call('/aivideo/jobs', { uid });
+  avJob = (r.data.items || []).find(x => x.id === aj1.data.job.id);
+  if (avJob?.status === 'succeeded') break;
+  await sleep(1000);
+}
+ok(avJob?.status === 'succeeded', '任务生成成功', avJob?.status + ' ' + (avJob?.error || ''));
+ok(!!avJob?.videoId, '出片已入库（有 videoId 才能预览/去素材库）');
+const genCall = aivCalls.find(c => c.type === 'generate');
+ok(genCall && genCall.body.model === 'wan-3.0' && genCall.body.resolution === '480p'
+  && genCall.body.duration === 5 && genCall.body.replyType === 'async',
+  '请求体字段符合 grsai 规范');
+ok(String(genCall?.body.firstFrame || '').startsWith('data:image/'),
+  '首帧按 base64 data URL 传给服务商');
+
+const avFileRes = await fetch(`${BASE}/api/aivideo/jobs/${avJob.id}/file?t=${encodeURIComponent(mediaToken)}`);
+const avBytes = Buffer.from(await avFileRes.arrayBuffer());
+ok(avFileRes.status === 200 && avBytes.length === AIV_BYTES.length
+  && crypto.createHash('sha256').update(avBytes).digest('hex') === crypto.createHash('sha256').update(AIV_BYTES).digest('hex'),
+  '成片下载字节与服务商产物一致', `HTTP ${avFileRes.status} ${avBytes.length}B`);
+const avCoverRes = await fetch(`${BASE}/api/aivideo/jobs/${avJob.id}/cover?t=${encodeURIComponent(mediaToken)}`);
+ok(avCoverRes.status === 200 && (avCoverRes.headers.get('content-type') || '').includes('image'),
+  '成片封面已生成');
+const avLib = await call('/videos?space=library&limit=50', { uid });
+ok((avLib.data.items || []).some(v => v.source === 'aivideo'), '成片自动进入素材库（source=aivideo）');
+
+const avHtml = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
+const avApp = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');
+const avCss = fs.readFileSync(path.join(root, 'public', 'css', 'app.css'), 'utf8');
+ok(avHtml.includes('data-view="aivideo"'), '导航有 AI 视频入口');
+ok(avApp.includes('loadAiVideo') && avApp.includes('submitAiVideo') && avApp.includes('aivQueueBody'),
+  'AI 视频视图（表单 / 队列 / 提交）已接入');
+ok(avCss.includes('.aiv-models') && avCss.includes('.aiv-bar'), 'AI 视频样式已就位');
+ok(!avHtml.includes('data-view="rank"') && !avApp.includes('loadRank'),
+  'Kalodata 榜单模块已彻底移除');
 
 const libSample = mkSample('qc-lib.mp4', '320x240', 1.2);
 const thumbSample = mkSample('qc-thumb.mp4', '360x640', 1.5);
@@ -1642,11 +1520,8 @@ for (const f of ['proxy.js', 'media.js', 'qc.js', 'phash.js', 'scriptgen.js']) {
   const s = fs.readFileSync(path.join(root, 'server', 'lib', f), 'utf8');
   ok(s.includes("require('./ffspawn')"), `${f} 的 ffmpeg 调用走 ffspawn（nice + 线程上限）`);
 }
-const ttdl = fs.readFileSync(path.join(root, 'server', 'lib', 'tiktokdl.js'), 'utf8');
-ok(ttdl.includes('COVER_CONCURRENCY'), '封面生成并发可用 COVER_CONCURRENCY 压低');
-ok(ttdl.includes('function sweepCaches'), 'rank 缓存有过期+超量清理（磁盘不再只涨不消）');
 const idxSrc = fs.readFileSync(path.join(root, 'server', 'index.js'), 'utf8');
-ok(idxSrc.includes('sweepCaches'), '启动流程挂了定期缓存清理');
+ok(idxSrc.includes("require('./lib/aivideo').start()"), '启动流程挂了 AI 视频队列');
 const composeSrc = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
 ok(composeSrc.includes('mem_limit: 768m') && !composeSrc.includes('cpus:'),
   '容器有内存上限（群晖内核不支持 cpus 配额，CPU 靠 nice+线程数管住）');

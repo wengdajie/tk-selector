@@ -1,0 +1,254 @@
+'use strict';
+/**
+ * AI 视频：参考素材上传 + 任务（单条队列）+ 设置
+ *   POST /api/aivideo/upload?kind=image|video|audio   上传首帧/尾帧/参考素材
+ *   POST /api/aivideo/jobs                            提交生成任务（单条队列）
+ *   GET  /api/aivideo/jobs                            任务列表 + 队列状态
+ *   POST /api/aivideo/jobs/:id/cancel                 取消
+ *   GET  /api/aivideo/jobs/:id/file|cover             成片 / 封面（支持 Range）
+ *   GET  /api/aivideo/models                          模型能力表
+ *   GET/PUT /api/settings/aivideo                     设置（管理员）
+ *   POST /api/settings/aivideo/test                   连通性测试
+ */
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
+const db = require('../db');
+const config = require('../config');
+const settings = require('../lib/settings');
+const aivideo = require('../lib/aivideo');
+const { requireUser, requireAdmin } = require('../middleware');
+const { uuid } = require('../lib/util');
+
+const r = express.Router();
+
+const tmpDir = path.join(config.dataDir, 'tmp');
+fs.mkdirSync(tmpDir, { recursive: true });
+const refsDir = path.join(config.dataDir, 'aivideo', 'refs');
+fs.mkdirSync(refsDir, { recursive: true });
+
+const KINDS = {
+  image: { exts: ['.png', '.jpg', '.jpeg', '.webp', '.bmp'], maxMb: 10 },
+  video: { exts: ['.mp4', '.mov', '.webm'], maxMb: 40 },
+  audio: { exts: ['.mp3', '.wav', '.m4a', '.aac', '.ogg'], maxMb: 15 },
+};
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, tmpDir),
+    filename: (req, file, cb) => cb(null, `ref-${uuid()}${path.extname(file.originalname).toLowerCase()}`),
+  }),
+  limits: { fileSize: 45 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const kind = KINDS[String(req.query.kind || '')];
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!kind) return cb(Object.assign(new Error('kind 必须是 image / video / audio'), { status: 400 }));
+    if (!kind.exts.includes(ext)) return cb(Object.assign(new Error(`该类型不支持 ${ext}`), { status: 400 }));
+    cb(null, true);
+  },
+});
+
+const mimeOf = ext => ({
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp',
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.ogg': 'audio/ogg',
+}[ext] || 'application/octet-stream');
+
+/* ---------------- 参考素材 ---------------- */
+r.post('/aivideo/upload', requireUser, upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '没有收到文件' });
+  const kind = String(req.query.kind || '');
+  const cap = KINDS[kind];
+  if (req.file.size > cap.maxMb * 1024 * 1024) {
+    try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+    return res.status(400).json({ error: `文件超过 ${cap.maxMb}MB（${kind}）` });
+  }
+  const name = path.basename(req.file.path);
+  try {
+    fs.renameSync(req.file.path, path.join(refsDir, name));
+  } catch {
+    try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+    return res.status(500).json({ error: '保存参考素材失败' });
+  }
+  res.json({ ok: true, kind, name, size: req.file.size, url: `/api/aivideo/refs/${encodeURIComponent(name)}` });
+});
+
+r.get('/aivideo/refs/:name', requireUser, (req, res) => {
+  const safe = path.basename(String(req.params.name || ''));
+  const abs = path.join(refsDir, safe);
+  if (!fs.existsSync(abs)) return res.status(404).json({ error: '参考素材不存在' });
+  res.setHeader('Content-Type', mimeOf(path.extname(safe).toLowerCase()));
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(abs);
+});
+
+/* ---------------- 模型能力 ---------------- */
+r.get('/aivideo/models', requireUser, (req, res) => {
+  const cfg = settings.getAiVideo();
+  res.json({
+    models: aivideo.MODELS,
+    configured: !!cfg.apiKey,
+    enabled: cfg.enabled,
+    defaultModel: cfg.defaultModel,
+  });
+});
+
+/* ---------------- 任务 ---------------- */
+function normRefs(v, kind) {
+  const cap = kind === 'video' ? 5 : 3;
+  if (!Array.isArray(v)) return [];
+  return v.slice(0, cap).map(item => {
+    const raw = typeof item === 'string' ? item : item?.path;
+    if (!raw) return null;
+    // 直接给公网 URL：服务商自己去拉（要求可公网访问）
+    if (/^https?:\/\//i.test(raw)) {
+      return { url: raw, name: String(item?.name || raw).slice(0, 120) };
+    }
+    const name = path.basename(String(raw));
+    const abs = path.join(refsDir, name);
+    if (!fs.existsSync(abs)) return null;
+    return { path: name, name: String(item?.name || name).slice(0, 120) };
+  }).filter(Boolean);
+}
+
+r.post('/aivideo/jobs', requireUser, async (req, res) => {
+  const b = req.body || {};
+  const model = String(b.model || settings.getAiVideo().defaultModel);
+  const meta = aivideo.MODELS[model];
+  if (!meta) return res.status(400).json({ error: '不支持的模型' });
+
+  const res_ = meta.resolutions.includes(String(b.resolution)) ? String(b.resolution) : meta.resolutions[1];
+  let duration = Math.max(2, Math.min(meta.maxDuration, Number(b.duration) || 5));
+  if (model === 'minimax-h3' && res_ === '1080p') duration = Math.min(10, duration);
+
+  const firstFrame = b.firstFrame ? path.basename(String(b.firstFrame)) : null;
+  const lastFrame = b.lastFrame ? path.basename(String(b.lastFrame)) : null;
+  for (const f of [firstFrame, lastFrame]) {
+    if (f && !fs.existsSync(path.join(refsDir, f))) return res.status(400).json({ error: '首帧/尾帧文件不存在，请重新上传' });
+  }
+
+  try {
+    const job = aivideo.enqueue({
+      model,
+      prompt: b.prompt,
+      createdBy: req.user.id,
+      params: {
+        resolution: res_,
+        duration,
+        aspectRatio: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'].includes(String(b.aspectRatio)) ? String(b.aspectRatio) : '9:16',
+        seed: b.seed ? Number(b.seed) : undefined,
+        firstFrame,
+        lastFrame,
+        refVideos: meta.supports.videos ? normRefs(b.refVideos, 'video') : [],
+        refAudios: meta.supports.audios ? normRefs(b.refAudios, 'audio') : [],
+      },
+    });
+    res.json({ ok: true, job, queue: aivideo.snapshot() });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+r.get('/aivideo/jobs', requireUser, (req, res) => {
+  res.json({ items: aivideo.list(Number(req.query.limit) || 30), queue: aivideo.snapshot() });
+});
+
+r.post('/aivideo/jobs/:id/cancel', requireUser, (req, res) => {
+  try { res.json({ ok: true, job: aivideo.cancel(req.params.id) }); }
+  catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+/** 成片：走 videos 的原片路径（入库时已生成缩略图并排了播放版） */
+function jobVideo(id) {
+  const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(id);
+  if (!row?.result_path) return { row, video: null };
+  const video = db.prepare('SELECT * FROM videos WHERE file_path = ?').get(row.result_path);
+  return { row, video };
+}
+
+r.get('/aivideo/jobs/:id/file', requireUser, (req, res) => {
+  const { video } = jobVideo(req.params.id);
+  if (!video) return res.status(404).json({ error: '成片还没生成或已被移动' });
+  const abs = path.join(config.mediaDir, video.file_path);
+  if (!fs.existsSync(abs)) return res.status(410).json({ error: '成片文件已被移动或删除' });
+  res.setHeader('Content-Type', video.mime || 'video/mp4');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(abs);
+});
+
+r.get('/aivideo/jobs/:id/cover', requireUser, (req, res) => {
+  const { row } = jobVideo(req.params.id);
+  if (!row?.cover_path) return res.status(404).json({ error: '封面还没生成' });
+  const abs = path.join(config.mediaDir, row.cover_path);
+  if (!fs.existsSync(abs)) return res.status(404).json({ error: '封面不存在' });
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(abs);
+});
+
+/* ---------------- 设置 ---------------- */
+const mask = key => (key ? `${key.slice(0, 6)}••••${key.slice(-4)}` : '');
+
+r.get('/settings/aivideo', requireUser, (req, res) => {
+  const cfg = settings.getAiVideo();
+  const ov = settings.aiVideoOverlay();
+  res.json({
+    enabled: cfg.enabled,
+    baseUrl: cfg.baseUrl,
+    apiKeyMasked: mask(cfg.apiKey),
+    hasKey: !!cfg.apiKey,
+    defaultModel: cfg.defaultModel,
+    models: aivideo.MODELS,
+    sources: Object.fromEntries(Object.entries(ov).map(([k, v]) => [k, v === null ? 'env' : 'db'])),
+    canEdit: req.user.role === 'admin',
+  });
+});
+
+r.put('/settings/aivideo', requireUser, requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const out = {};
+  if ('aivideo_api_key' in b) {
+    const v = String(b.aivideo_api_key ?? '').trim();
+    if (v && (v.length > 200 || /\s/.test(v))) return res.status(400).json({ error: 'API Key 不能含空格且不超过 200 字符' });
+    out.aivideo_api_key = v;
+  }
+  if ('aivideo_base_url' in b) {
+    const v = String(b.aivideo_base_url || '').trim().replace(/\/+$/, '');
+    if (v && !/^https?:\/\/.+/.test(v)) return res.status(400).json({ error: '接口地址要以 http(s):// 开头' });
+    out.aivideo_base_url = v;
+  }
+  if ('aivideo_model' in b) {
+    if (!aivideo.MODELS[String(b.aivideo_model)]) return res.status(400).json({ error: '不支持的默认模型' });
+    out.aivideo_model = String(b.aivideo_model);
+  }
+  if ('aivideo_enabled' in b) out.aivideo_enabled = b.aivideo_enabled ? '1' : '0';
+  if (!Object.keys(out).length) return res.status(400).json({ error: '没有要保存的项' });
+  for (const [k, v] of Object.entries(out)) settings.set(k, v, req.user.id);
+  console.log(`[settings] ${req.user.name} 更新 AI 视频配置: ${Object.keys(out).join(', ')}`);
+  const cfg = settings.getAiVideo();
+  res.json({ ok: true, saved: Object.keys(out), enabled: cfg.enabled, baseUrl: cfg.baseUrl, apiKeyMasked: mask(cfg.apiKey), hasKey: !!cfg.apiKey, defaultModel: cfg.defaultModel });
+});
+
+r.post('/settings/aivideo/test', requireUser, requireAdmin, async (req, res) => {
+  const cfg = settings.getAiVideo();
+  if (!cfg.apiKey) return res.json({ ok: false, reason: '还没有填 API Key' });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    // 用一个必然失败但鉴权路径完整的调用验证 Key：查询一个随机任务 id
+    const r0 = await fetch(`${cfg.baseUrl}/v1/api/result?id=test-${Date.now()}`, {
+      headers: { authorization: `Bearer ${cfg.apiKey}` },
+      signal: ctrl.signal,
+    });
+    if (r0.status === 401 || r0.status === 403) {
+      return res.json({ ok: false, reason: 'API Key 无效或没有权限' });
+    }
+    res.json({ ok: true, baseUrl: cfg.baseUrl, httpStatus: r0.status });
+  } catch (e) {
+    res.json({ ok: false, reason: e?.name === 'AbortError' ? '连接超时（15s）' : (e.message || '无法连接') });
+  } finally { clearTimeout(timer); }
+});
+
+module.exports = r;

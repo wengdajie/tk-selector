@@ -46,26 +46,15 @@ module.exports = {
     timeoutMs: Number(process.env.AI_TIMEOUT_MS || 300000),   // 拆解一次要传多张图 + 长 prompt，120s 对慢模型不够
   },
 
-  // ---- TikTok 视频榜单（Kalodata OpenAPI）----
-  kalodata: {
-    baseUrl: (process.env.KALODATA_BASE_URL || 'https://www.kalodata.com').replace(/\/+$/, ''),
-    apiKey: process.env.KALODATA_API_KEY || '',
-    region: process.env.KALODATA_REGION || 'US',
-    language: process.env.KALODATA_LANGUAGE || 'zh-CN',
-    currency: process.env.KALODATA_CURRENCY || 'USD',
-    days: Math.min(30, Math.max(1, Number(process.env.KALODATA_DAYS || 15))),
-    refreshMinutes: Math.max(15, Number(process.env.KALODATA_REFRESH_MINUTES || 60)),
-    // 出厂类目：ID 留空，由设置页「自动识别」按名称从 Kalodata 类目树里补全
-    categories: [
-      { name: '保护壳', id: '' },
-      { name: '屏幕保护膜', id: '' },
-      { name: '皮肤', id: '' },
-    ],
-    // 视频下载通道：NAS 直连 TikTok 通常不通，需要自建解析接口或给 yt-dlp 配代理
-    resolverUrl: process.env.KALODATA_RESOLVER_URL || '',   // 例：http://192.168.1.10:9000/resolve?url={url}
-    resolverKey: process.env.KALODATA_RESOLVER_KEY || '',
-    downloadProxy: process.env.KALODATA_DOWNLOAD_PROXY || '', // 例：http://192.168.1.10:7890（yt-dlp --proxy）
-    ytdlpPath: process.env.YTDLP_PATH || '',                    // 不填则自动探测 /usr/local/bin/yt-dlp
+  // ---- AI 视频生成（grsai 统一视频接口：wan-3.0 / minimax-h3 / agnes-video-2.5）----
+  aiVideo: {
+    enabled: String(process.env.AIVIDEO_ENABLED || '1') !== '0',
+    // 国内节点；海外部署可换 https://grsaiapi.com
+    baseUrl: (process.env.AIVIDEO_BASE_URL || 'https://grsai.dakka.com.cn').replace(/\/+$/, ''),
+    apiKey: process.env.AIVIDEO_API_KEY || '',   // 留空则回退「AI 脚本拆解」里配的 Key
+    defaultModel: process.env.AIVIDEO_MODEL || 'wan-3.0',
+    pollMs: Math.max(5000, Number(process.env.AIVIDEO_POLL_MS || 15000)),
+    timeoutMs: Number(process.env.AIVIDEO_TIMEOUT_MS || 2 * 3600 * 1000),  // 官方任务上限 2 小时
   },
 
   // ---- 群通知（企业微信 / 飞书 / 钉钉 群机器人 webhook）----
