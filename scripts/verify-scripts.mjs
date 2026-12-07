@@ -920,6 +920,11 @@ for (const fn of ['loadDashboard', 'loadVideos', 'loadRequests', 'loadScripts', 
 ok(avApp.includes('loadAiVideo') && avApp.includes('submitAiVideo') && avApp.includes('aivQueueBody'),
   'AI 视频视图（表单 / 队列 / 提交）已接入');
 ok(avCss.includes('.aiv-models') && avCss.includes('.aiv-bar'), 'AI 视频样式已就位');
+// v1.20.0：表单改为紧凑三列（起始画面 + 参考视频 + 参考音频同排），大图框从 150px 收到 88px
+ok(avApp.includes("class: 'aiv-grid'") && avApp.includes('aiv-ref-head'),
+  'AI 视频表单采用紧凑三列布局（省掉整行独占的输入框）');
+ok(avCss.includes('.aiv-grid') && /\.aiv-frame\s*\{[^}]*height:\s*88px/.test(avCss),
+  '首尾帧图框已压缩到 88px，不再浪费整屏高度');
 ok(avApp.includes("prefillAiFrom({ scriptId") && avApp.includes("prefillAiFrom({ videoId"),
   '脚本库 / 素材库都有「送进 AI 视频」入口');
 ok(avApp.includes('savePathAbs') && avApp.includes('已存 NAS'), '成片展示 NAS 保存路径');
@@ -1555,6 +1560,20 @@ ok(composeSrc.includes('mem_limit: 768m') && !composeSrc.includes('cpus:'),
   '容器有内存上限（群晖内核不支持 cpus 配额，CPU 靠 nice+线程数管住）');
 ok(composeSrc.includes('max-size: "10m"'), '容器日志自动轮转');
 ok(composeSrc.includes('--max-old-space-size=384'), 'Node 堆上限已配置');
+ok(composeSrc.includes('restart: unless-stopped'), '容器崩溃后 Docker 会自动拉起');
+
+// v1.20.0 崩溃自愈：进程内兜底 + NAS 看门狗
+ok(idxSrc.includes("process.on('uncaughtException'") && idxSrc.includes("process.on('unhandledRejection'"),
+  '未捕获异常/未处理的 Promise 会被记录并以非 0 退出（交给 Docker 重启）');
+ok(idxSrc.includes('crash.log'), '崩溃现场落盘到 logs/crash.log（容器日志轮转后仍可查）');
+const wdSrc = fs.readFileSync(path.join(root, 'deploy', 'watchdog.sh'), 'utf8');
+ok(wdSrc.includes('unhealthy') && wdSrc.includes('FailingStreak') && wdSrc.includes('/healthz'),
+  '看门狗按健康检查连续失败阈值重启卡死容器');
+ok(wdSrc.includes('created') && wdSrc.includes('tk-tunnel'),
+  '看门狗处理 created 状态与隧道容器停止');
+const hookSrc = fs.readFileSync(path.join(root, 'deploy', 'S99tk-crontab.sh'), 'utf8');
+ok(hookSrc.includes('watchdog.sh') && hookSrc.includes('update-public-base.sh'),
+  '开机钩子会补回看门狗与公网自愈两条 crontab');
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail) console.log('\n服务端日志片段：\n' + log.slice(-1500));

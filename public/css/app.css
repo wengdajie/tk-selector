@@ -2341,40 +2341,56 @@ select { appearance: none; cursor: pointer; }
 .aiv-model span { font-size: 10px; color: var(--tx3); line-height: 1.4; }
 .aiv-check { position: absolute; top: 8px; right: 10px; font-style: normal; color: var(--brand); font-weight: 700; }
 
-.aiv-frames { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.aiv-frame-wrap { display: flex; flex-direction: column; gap: 6px; }
-.aiv-frame-wrap > label { font-size: 11px; color: var(--tx2); }
+.aiv-grid { display: grid; grid-template-columns: 292px minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.aiv-media { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.aiv-frames { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .aiv-frame {
-  position: relative; height: 150px; border-radius: 10px; cursor: pointer;
+  position: relative; height: 88px; border-radius: 9px; cursor: pointer;
   border: 1px dashed var(--line); background: var(--panel-2);
   display: grid; place-items: center; overflow: hidden;
 }
 .aiv-frame:hover { border-color: var(--brand); }
 .aiv-frame.has { border-style: solid; }
 .aiv-frame img { width: 100%; height: 100%; object-fit: cover; }
-.aiv-frame-ph { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--tx3); font-size: 11px; }
-.aiv-frame-ph b { font-size: 22px; font-weight: 400; line-height: 1; }
+.aiv-frame-ph { display: flex; flex-direction: column; align-items: center; gap: 2px; color: var(--tx3); font-size: 10px; }
+.aiv-frame-ph b { font-size: 16px; font-weight: 400; line-height: 1; }
 .aiv-x {
   position: absolute; top: 6px; right: 6px; z-index: 2;
   width: 22px; height: 22px; border-radius: 50%; cursor: pointer;
   border: 0; background: rgba(0,0,0,.55); color: #fff; line-height: 1;
 }
 
-.aiv-refbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.aiv-url { flex: 1; min-width: 180px; height: 32px; }
-.aiv-refs { display: flex; flex-wrap: wrap; gap: 6px; }
+/* 参考素材：标题行 + 药丸区，省掉整行独占的输入框 */
+.aiv-refblock { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.aiv-ref-head { display: flex; align-items: center; gap: 6px; min-height: 22px; flex-wrap: wrap; }
+.aiv-ref-head > label { font-size: 11px; color: var(--tx2); }
+.aiv-cap { font-size: 10px; color: var(--tx3); }
+.aiv-mini {
+  height: 22px; padding: 0 8px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel-2);
+  color: var(--tx3); font-size: 10.5px; line-height: 1; font-family: inherit;
+}
+.aiv-mini:hover { color: var(--brand); border-color: var(--brand); }
+.aiv-refs {
+  min-height: 56px; display: flex; flex-wrap: wrap; gap: 6px;
+  align-content: flex-start; padding: 7px 8px;
+  border: 1px dashed var(--line); border-radius: 9px;
+}
+.aiv-ref-empty { font-size: 10.5px; color: var(--tx3); }
+.aiv-urlwrap { display: flex; gap: 6px; }
+.aiv-url { width: 100%; height: 30px; min-width: 0; }
 .aiv-ref {
   display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
-  padding: 4px 8px; border-radius: 8px; background: var(--panel-2);
+  padding: 3px 7px; border-radius: 7px; background: var(--panel);
   border: 1px solid var(--line); font-size: 10.5px; color: var(--tx2);
 }
-.aiv-ref b { font-weight: 500; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aiv-ref b { font-weight: 500; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .aiv-ref button { border: 0; background: transparent; color: var(--tx3); cursor: pointer; font-size: 12px; padding: 0 2px; }
 .aiv-ref button:hover { color: var(--danger); }
 
 .aiv-prompt {
-  width: 100%; resize: vertical; min-height: 96px;
-  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+  width: 100%; resize: vertical; min-height: 84px;
+  padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--panel-2); color: var(--tx); font-size: 12.5px; line-height: 1.7;
   font-family: inherit;
 }
@@ -2382,6 +2398,7 @@ select { appearance: none; cursor: pointer; }
 .aiv-params { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .aiv-params > label { font-size: 11px; color: var(--tx3); margin-left: 4px; }
 .aiv-params select { height: 32px; }
+.aiv-foot-hint { margin: 0; }
 
 .aiv-running { padding: 12px 14px; border-bottom: 1px solid var(--line); background: var(--panel-2); }
 .aiv-run-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
@@ -2405,10 +2422,27 @@ select { appearance: none; cursor: pointer; }
 .aiv-err { font-size: 10.5px; color: var(--danger); line-height: 1.5; }
 .aiv-job-acts { display: flex; gap: 6px; flex-wrap: wrap; flex: none; }
 
+@media (max-width: 1100px) {
+  .aiv-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .aiv-media { grid-column: 1 / -1; }
+}
+
 @media (max-width: 720px) {
-  .aiv-models { grid-template-columns: 1fr; }
-  .aiv-frames { grid-template-columns: 1fr; }
-  .aiv-frame { height: 120px; }
+  /* 手机上模型卡改为横向滑动，省掉三行堆叠的高度 */
+  .aiv-models {
+    display: flex; overflow-x: auto; gap: 8px; padding-bottom: 2px;
+    scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .aiv-models::-webkit-scrollbar { display: none; }
+  .aiv-model { flex: 0 0 72%; scroll-snap-align: start; }
+  .aiv-grid { grid-template-columns: 1fr; }
+  .aiv-media { grid-column: auto; }
+  .aiv-frames { grid-template-columns: 1fr 1fr; }
+  .aiv-frame { height: 96px; }
+  .aiv-refs { min-height: 44px; }
+  .aiv-params { gap: 6px; }
+  .aiv-params .btn-primary { width: 100%; height: 38px; margin-top: 2px; }
   .aiv-job { flex-wrap: wrap; }
   .aiv-job-acts { width: 100%; justify-content: flex-end; }
 }
@@ -2436,3 +2470,7 @@ select { appearance: none; cursor: pointer; }
 .aiv-src b { font-size: 12px; color: var(--tx); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .aiv-src .aiv-x { position: static; margin-left: auto; flex: none; }
 .aiv-nas { font-size: 10.5px; color: var(--tx3); word-break: break-all; }
+
+/* AI 视频：队列空状态更紧凑，别把整屏占满 */
+.aiv-page .empty { padding: 26px 20px; gap: 7px; }
+.aiv-page .empty .ico { width: 40px; height: 40px; border-radius: 13px; font-size: 17px; }

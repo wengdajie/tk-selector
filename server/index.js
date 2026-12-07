@@ -8,6 +8,39 @@ const { requireUser, requireAdmin } = require('./middleware');
 
 require('./db'); // 初始化表结构与种子数据
 
+/* ---------------- 崩溃兜底 ----------------
+ * Node 默认遇未捕获异常会直接退出；这里额外做两件事：
+ *   1) 把现场写进 <data>/logs/crash.log（容器日志会被轮转，排障时常已丢）
+ *   2) 明确以非 0 退出，交给 Docker 的 restart: unless-stopped 立即拉起
+ * 说明：容器「活着但卡死」的情况由 NAS 上的 watchdog 脚本按健康检查处理。
+ */
+function logCrash(kind, err) {
+  const line = `[${new Date().toISOString()}] ${kind}: ${err?.stack || err?.message || err}\n`;
+  try {
+    const dir = path.join(config.dataDir, 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'crash.log');
+    fs.appendFileSync(file, line);
+    if (fs.statSync(file).size > 256 * 1024) {
+      // 只留最近 128KB，避免长期跑下来把磁盘吃满
+      const buf = fs.readFileSync(file);
+      fs.writeFileSync(file, buf.subarray(buf.length - 128 * 1024));
+    }
+  } catch { /* 日志失败不影响退出 */ }
+  console.error(`[fatal] ${kind}:`, err);
+}
+
+let exiting = false;
+function bail(kind, err) {
+  logCrash(kind, err);
+  if (exiting) return;
+  exiting = true;
+  // 留一点时间把日志刷到 stdout，然后主动退出让容器被重启
+  setTimeout(() => process.exit(1), 100);
+}
+process.on('uncaughtException', err => bail('uncaughtException', err));
+process.on('unhandledRejection', err => bail('unhandledRejection', err));
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);

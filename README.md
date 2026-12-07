@@ -335,6 +335,7 @@ AI 接入走 OpenAI 兼容协议，默认指向 [grsai.com](https://grsai.com/) 
   - `wan-3.0`：首尾帧 + 参考视频/音频，480p/720p/1080p，最长 30s
   - `minimax-h3`：文生 / 图生 / 首尾帧，480p/768p/1080p，最长 15s（1080p 限 10s）
   - `agnes-video-2.5`：全模态参考（图/视频/音频），720p/1080p/2K，最长 12s
+- **版面**：模型选卡 + 「起始画面（首/尾帧）· 参考视频 · 参考音频」三列同排，提示词与参数紧随其后；桌面端整个表单约 390px 高（原来要 730px），手机端模型卡改为横向滑动、提交按钮整行显示
 - **输入**：首帧 / 尾帧（图片上传）、参考视频最多 5 段（文件或公网 URL）、参考音频最多 3 段、提示词、画面比例 / 分辨率 / 时长
 - **与脚本库 / 素材库打通（一键预填，不扣费）**：
   - 脚本详情 → 「🎬 用这条脚本生成 AI 视频」：用 `replicate_prompt` 填提示词，并自动从原素材抽首帧
@@ -496,6 +497,37 @@ node scripts/verify-scripts.mjs   # 133 项：AI 拆解全链路 + 群通知推�
   | --- | --- |
 - `?theme=light|dark` 强制主题
 - `?open=<视频ID>` 直接打开某条素材的详情
+
+## 崩溃自愈（自动重启）
+
+进程崩了、卡死了都希望能自己站起来，这里有**三层**兜底：
+
+| 层 | 机制 | 覆盖场景 | 恢复时间 |
+|---|---|---|---|
+| 1 | `restart: unless-stopped` | 进程崩溃退出（含 OOM 被杀） | 秒级 |
+| 2 | 进程内 `uncaughtException` / `unhandledRejection` 兜底 | 未捕获异常：先把现场写进 `data/logs/crash.log`，再以非 0 退出交给 Docker 拉起 | 秒级 |
+| 3 | NAS 看门狗 `deploy/watchdog.sh`（cron 每 2 分钟） | 进程**活着但卡死**（健康检查连续失败 ≥3 次且 `/healthz` 不通）、Docker 重启后停在 `created`、隧道容器停了 | ≤2 分钟 |
+
+看门狗不会去启动「人工 stop 的容器」（避免和运维操作打架），只有在容器重启策略被改成 `no/空` 时才兜底 start。
+
+安装（NAS 上执行一次，之后开机钩子会自动补回 crontab）：
+
+```bash
+# 上传 deploy/watchdog.sh 后
+chmod +x /volume1/docker/tk/tk-selector/deploy/watchdog.sh
+/usr/local/bin/docker inspect tk-selector >/dev/null && echo OK
+# 开机钩子（DSM 重启后自动补回 watchdog + 公网自愈两条 crontab）
+cp deploy/S99tk-crontab.sh /usr/local/etc/rc.d/S99tk-crontab.sh
+chmod +x /usr/local/etc/rc.d/S99tk-crontab.sh
+sh /usr/local/etc/rc.d/S99tk-crontab.sh
+```
+
+排障时先看两处日志：
+
+```bash
+tail -n 50 /volume1/docker/tk/tk-selector/logs/watchdog.log   # 看门狗动作记录
+tail -n 50 /volume1/docker/tk/tk-selector/data/logs/crash.log  # 崩溃堆栈（容器日志轮转后仍保留）
+```
 
 ## 常见问题
 
