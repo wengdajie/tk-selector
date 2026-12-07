@@ -43,17 +43,7 @@ curl_health() {
 if ! $D inspect "$C" >/dev/null 2>&1; then
   say "容器 $C 不存在，执行 compose up"
   (cd "$DIR" && $D compose up -d >> "$LOG" 2>&1)
-  # ---------- 心跳 ----------
-# 每小时最多一条：没有故障时日志否则永远是空的，无法确认 cron 是否真在跑
-BEAT=/tmp/tk-watchdog.beat
-NOW=$(date +%s)
-LAST=$(cat "$BEAT" 2>/dev/null || echo 0)
-if [ $((NOW - LAST)) -ge 3600 ]; then
-  echo "$NOW" > "$BEAT" 2>/dev/null
-  say "心跳：容器=$state 健康=$health /healthz=$(curl_health)"
-fi
-
-exit 0
+  exit 0
 fi
 
 state=$($D inspect -f '{{.State.Status}}' "$C" 2>/dev/null)
@@ -120,6 +110,16 @@ if $D inspect "$T" >/dev/null 2>&1; then
     # 隧道重启会换域名，顺带跑一次自愈（脚本内部幂等）
     [ -x "$DIR/deploy/update-public-base.sh" ] && "$DIR/deploy/update-public-base.sh" >> "$LOG" 2>&1
   fi
+fi
+
+# ---------- 心跳 ----------
+# 每小时最多一条：没有故障时日志否则永远是空的，无法确认 cron 是否真在跑
+BEAT=/tmp/tk-watchdog.beat
+NOW=$(date +%s)
+LAST=$(cat "$BEAT" 2>/dev/null || echo 0)
+if [ $((NOW - LAST)) -ge 3600 ]; then
+  echo "$NOW" > "$BEAT" 2>/dev/null
+  say "心跳：容器=${state:-?} 健康=${health:-?} /healthz=$(curl_health)"
 fi
 
 exit 0
