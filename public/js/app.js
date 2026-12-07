@@ -1380,6 +1380,82 @@ async function downloadAiJob(job, btn) {
   }
 }
 
+async function loadVideos(append = false) {
+  S.loading = true;
+  if (!append) $('#view').replaceChildren(skeleton(8));
+
+  const p = new URLSearchParams({ space: S.space, limit: '60', offset: String(S.offset), sort: S.sort });
+  if (S.from || S.to) {
+    if (S.from) p.set('from', S.from);
+    if (S.to) p.set('to', S.to);
+  } else if (S.view === 'daily' && S.date) {
+    p.set('date', S.date);
+  }
+  if (S.q) p.set('q', S.q);
+  if (S.tag) p.set('tag', S.tag);
+  if (S.filter === 'new' || S.filter === 'picked') p.set('status', S.filter);
+  if (S.filter === 'notDownloaded') p.set('notDownloaded', '1');
+  if (S.filter === 'hasComments') p.set('hasComments', '1');
+  if (S.filter === 'starred') p.set('starred', '1');
+  if (S.filter === 'star4') p.set('minRating', '4');
+  if (S.filter === 'qcBad') p.set('qc', 'bad');
+  if (S.stage) p.set('stage', S.stage);
+
+  try {
+    const data = await api('/videos?' + p);
+    S.items = append ? [...S.items, ...data.items] : data.items;
+    S.dates = data.dates;
+    S.tags = data.tags;
+    S.total = data.total;
+    renderToolbar();
+    renderList();
+  } catch (e) {
+    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+  } finally {
+    S.loading = false;
+  }
+}
+
+async function loadRequests() {
+  $('#view').replaceChildren(skeleton(4));
+  try {
+    const p = new URLSearchParams();
+    if (S.reqFilter !== 'all') p.set('status', S.reqFilter);
+    if (S.q) p.set('q', S.q);
+    const data = await api('/requests?' + p);
+    S.requests = data.items;
+    S.reqCounts = data.counts;
+    renderRequests();
+  } catch (e) {
+    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+  }
+}
+
+async function loadRecords() {
+  $('#view').replaceChildren(skeleton(3));
+  try {
+    const data = await api('/downloads?limit=200');
+    renderRecords(data.items);
+  } catch (e) {
+    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+  }
+}
+
+async function loadMembers() {
+  $('#view').replaceChildren(skeleton(2));
+  try {
+    const [data, st] = await Promise.all([
+      api('/users'),
+      api('/stats').catch(() => null),
+    ]);
+    S.members = data.items;
+    if (st) S.stats = st;
+    renderMembers();
+  } catch (e) {
+    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+  }
+}
+
 /* ========================= 系统设置（管理员） ========================= */
 async function loadSettings() {
   $('#view').replaceChildren(skeleton(2));

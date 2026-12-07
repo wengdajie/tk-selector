@@ -913,6 +913,10 @@ const avHtml = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
 const avApp = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');
 const avCss = fs.readFileSync(path.join(root, 'public', 'css', 'app.css'), 'utf8');
 ok(avHtml.includes('data-view="aivideo"'), '导航有 AI 视频入口');
+// 防回归：所有视图加载函数必须存在（曾因批量删代码误删 loadVideos 导致页面空白）
+for (const fn of ['loadDashboard', 'loadVideos', 'loadRequests', 'loadScripts', 'loadRecords', 'loadMembers', 'loadSettings', 'loadAiVideo']) {
+  ok(new RegExp(`(async )?function ${fn}\\b`).test(avApp), `视图加载函数 ${fn} 存在`);
+}
 ok(avApp.includes('loadAiVideo') && avApp.includes('submitAiVideo') && avApp.includes('aivQueueBody'),
   'AI 视频视图（表单 / 队列 / 提交）已接入');
 ok(avCss.includes('.aiv-models') && avCss.includes('.aiv-bar'), 'AI 视频样式已就位');
