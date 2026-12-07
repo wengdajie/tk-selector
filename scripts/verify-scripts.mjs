@@ -919,6 +919,8 @@ ok(avCss.includes('.aiv-models') && avCss.includes('.aiv-bar'), 'AI 视频样式
 ok(avApp.includes("prefillAiFrom({ scriptId") && avApp.includes("prefillAiFrom({ videoId"),
   '脚本库 / 素材库都有「送进 AI 视频」入口');
 ok(avApp.includes('savePathAbs') && avApp.includes('已存 NAS'), '成片展示 NAS 保存路径');
+ok(avApp.includes('来自脚本') && avApp.includes('来自素材'), '任务行标注来源（脚本 / 素材）');
+ok(avApp.includes('AIV_FORM.source = null'), '提交后清空来源，避免下次误标');
 ok(!avHtml.includes('data-view="rank"') && !avApp.includes('loadRank'),
   'Kalodata 榜单模块已彻底移除');
 

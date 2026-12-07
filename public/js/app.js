@@ -1324,6 +1324,7 @@ async function submitAiVideo(btn) {
       },
     });
     AIV_FORM.prompt = '';
+    AIV_FORM.source = null;   // 来源只用于这一次任务，避免下一次手填被误标
     toast('已提交，进入单条队列', 'ok');
     S.aivideoQueue = r.queue || null;
     await loadAiVideo();
