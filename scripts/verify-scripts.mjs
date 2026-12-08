@@ -962,6 +962,52 @@ const badRef = await call('/aivideo/jobs', {
 ok(badRef.status === 400 && String(badRef.data.error || '').includes('参考素材'),
   '参考素材解析不到时明确报错（不再静默丢弃）', `${badRef.status} ${badRef.data?.error || ''}`);
 
+/* ---- 参考图（images）：独立入口，且与首尾帧互斥 ---- */
+const img2 = path.join(tmp, 'ref-img-2.png');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'color=c=0xcc6633:s=240x320', '-frames:v', '1', img2]);
+const img2Fd = new FormData();
+img2Fd.append('file', new Blob([fs.readFileSync(img2)], { type: 'image/png' }), 'img2.png');
+const img2Up = await (await fetch(`${BASE}/api/aivideo/upload?kind=image`, {
+  method: 'POST', headers: { 'x-user-id': uid }, body: img2Fd,
+})).json();
+ok(!!img2Up.name, '第二张参考图上传成功');
+
+const imgJob = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: {
+    model: 'agnes-video-2.5', prompt: '按参考图构图与配色生成', resolution: '720p', duration: 4,
+    // 故意同时传首帧：参考图与首尾帧互斥，首帧应被忽略
+    refImages: [{ name: '图1', file: upJson.name }, { name: '图2', file: img2Up.name }],
+    refVideos: [{ name: '参考片段', file: rvUp.name }],
+    firstFrame: upJson.name,
+  },
+});
+ok(imgJob.status === 200, '带参考图的任务可提交', String(imgJob.status));
+ok(imgJob.data.job.params.refImages?.length === 2, '任务参数记录 2 张参考图');
+
+let imgGen = null;
+for (let i = 0; i < 60; i++) {
+  imgGen = aivCalls.find(c => c.type === 'generate' && String(c.body.prompt || '').includes('按参考图构图'));
+  if (imgGen) break;
+  await sleep(1000);
+}
+ok(!!imgGen, '带参考图的任务已真正发往服务商');
+ok(Array.isArray(imgGen?.body.images) && imgGen.body.images.length === 2,
+  '请求体包含 2 张参考图（images 字段）', JSON.stringify((imgGen?.body.images || []).map(v => String(v).slice(0, 18))));
+ok(String(imgGen?.body.images?.[0] || '').startsWith('data:image/'), '参考图以 base64 data URL 传给服务商');
+ok(!imgGen?.body.firstFrame && !imgGen?.body.lastFrame,
+  '有参考图时不传首尾帧（服务商规定互斥）');
+ok(Array.isArray(imgGen?.body.videos) && imgGen.body.videos.length === 1,
+  '参考图模式仍可同时带参考视频（两者不互斥）');
+
+const mmOne = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: { model: 'minimax-h3', prompt: 'x', resolution: '720p', duration: 4, firstFrame: upJson.name },
+});
+ok(mmOne.status === 400 && String(mmOne.data.error || '').includes('首帧和尾帧'),
+  'minimax 只给首帧时明确报错（文档要求成对）', `${mmOne.status} ${mmOne.data?.error || ''}`);
+
 const avFileRes = await fetch(`${BASE}/api/aivideo/jobs/${avJob.id}/file?t=${encodeURIComponent(mediaToken)}`);
 const avBytes = Buffer.from(await avFileRes.arrayBuffer());
 ok(avFileRes.status === 200 && avBytes.length === AIV_BYTES.length

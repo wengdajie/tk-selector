@@ -27,20 +27,24 @@ const MODELS = {
     note: '首尾帧 + 参考视频/音频 · 2-30s · 45% 折扣中',
     resolutions: ['480p', '720p', '1080p'],
     maxDuration: 30,
-    supports: { firstFrame: true, lastFrame: true, audios: true, videos: true, framesExclusiveWithAudio: true },
+    maxImages: 10,
+    supports: { firstFrame: true, lastFrame: true, audios: true, videos: true, images: true, framesExclusiveWithAudio: true },
   },
   'minimax-h3': {
     label: 'MiniMax H3',
     note: '文生 / 图生 / 首尾帧 · 最长 15s（1080p 限 10s）',
     resolutions: ['480p', '768p', '1080p'],
     maxDuration: 15,
-    supports: { firstFrame: true, lastFrame: true, audios: true, videos: false, framesExclusiveWithAudio: false },
+    maxImages: 9,
+    // 用首尾帧时首帧与尾帧必须都填（文档要求）
+    supports: { firstFrame: true, lastFrame: true, audios: true, videos: false, images: true, framesNeedBoth: true, framesExclusiveWithAudio: true },
   },
   'agnes-video-2.5': {
     label: 'Agnes 2.5',
     note: '全模态参考（图/视频/音频）· 最长 12s · 720p/1080p/2K',
     resolutions: ['720p', '1080p', '2k'],
     maxDuration: 12,
+    maxImages: 5,
     // 文档：firstFrame / lastFrame 与 images、audios 互斥（videos 不受限）
     supports: { firstFrame: true, lastFrame: true, audios: true, videos: true, framesExclusiveWithAudio: true, videosRequireFlag: true },
   },
@@ -161,6 +165,7 @@ function buildBody(job) {
 
   const first = p.firstFrame ? fileToDataUrl(p.firstFrame) : '';
   const last = p.lastFrame ? fileToDataUrl(p.lastFrame) : '';
+  const images = (p.refImages || []).filter(Boolean).map(refSource).filter(Boolean);
   const audios = (p.refAudios || []).filter(Boolean).map(refSource).filter(Boolean);
   // wan 文档：videos 项只认 url；agnes 文档：url + requireAudio（必填，字符串）
   const videos = (p.refVideos || []).filter(Boolean).map(x => {
@@ -171,19 +176,24 @@ function buildBody(job) {
     return item;
   }).filter(Boolean);
 
-  console.log(`[aivideo] 出站 ${job.id} ${job.model} first=${first ? 'y' : 'n'} last=${last ? 'y' : 'n'} videos=${videos.length} audios=${audios.length}`);
+  // 文档：firstFrame/lastFrame 与 images、audios 互斥 → 有参考图就只用参考图
+  const useImages = images.length > 0;
+  console.log(`[aivideo] 出站 ${job.id} ${job.model} images=${images.length} first=${first && !useImages ? 'y' : 'n'} last=${last && !useImages ? 'y' : 'n'} videos=${videos.length} audios=${audios.length}`);
 
-  if (job.model === 'minimax-h3') {
+  if (useImages) {
+    body.images = images;
+    // 参考图与音频可共存（只有首尾帧才和音频互斥）
+    if (audios.length) body.audios = audios;
+  } else if (job.model === 'minimax-h3') {
     const imgs = [first, last].filter(Boolean);
     if (imgs.length) body.images = imgs;
-    if (audios.length) body.audios = audios;
-    return body;
+    if (audios.length && !imgs.length) body.audios = audios;
+  } else {
+    if (first) body.firstFrame = first;
+    if (last) body.lastFrame = last;
+    if (audios.length && !(first || last)) body.audios = audios;
   }
 
-  if (first) body.firstFrame = first;
-  if (last) body.lastFrame = last;
-  // 文档标注首/尾帧与 audios 互斥：同时传会 400，按文档取舍
-  if (audios.length && !(caps.framesExclusiveWithAudio && (first || last))) body.audios = audios;
   if (videos.length) body.videos = videos;
   return body;
 }

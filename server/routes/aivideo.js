@@ -177,8 +177,8 @@ r.post('/aivideo/prefill', requireUser, async (req, res) => {
 });
 
 /* ---------------- 任务 ---------------- */
-function normRefs(v, kind) {
-  const cap = kind === 'video' ? 5 : 3;
+function normRefs(v, kind, capOverride) {
+  const cap = Number(capOverride) || (kind === 'video' ? 5 : kind === 'image' ? 10 : 3);
   if (v == null) return [];
   if (!Array.isArray(v)) throw Object.assign(new Error('参考素材格式不正确'), { status: 400 });
   const out = [];
@@ -222,6 +222,18 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
     if (f && !fs.existsSync(path.join(refsDir, f))) return res.status(400).json({ error: '首帧/尾帧文件不存在，请重新上传' });
   }
 
+  let refImages = [];
+  try {
+    refImages = meta.maxImages ? normRefs(b.refImages, 'image', meta.maxImages) : [];
+  } catch (e) {
+    return res.status(e.status || 400).json({ error: e.message });
+  }
+
+  // 文档：用到首尾帧时首帧和尾帧必须同时给（minimax），且首尾帧与参考图互斥
+  if (!refImages.length && meta.supports?.framesNeedBoth && (firstFrame || lastFrame) && !(firstFrame && lastFrame)) {
+    return res.status(400).json({ error: `${meta.label} 使用首尾帧时，首帧和尾帧必须同时上传` });
+  }
+
   try {
     const job = aivideo.enqueue({
       model,
@@ -236,6 +248,7 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
         seed: b.seed ? Number(b.seed) : undefined,
         firstFrame,
         lastFrame,
+        refImages,
         refVideos: meta.supports.videos ? normRefs(b.refVideos, 'video') : [],
         refAudios: meta.supports.audios ? normRefs(b.refAudios, 'audio') : [],
       },

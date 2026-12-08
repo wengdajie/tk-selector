@@ -982,9 +982,11 @@ const AIV_FORM = {
   duration: 5,
   aspectRatio: '9:16',
   prompt: '',
-  firstFrame: null,   // { name, url }
+  firstFrame: null,   // { name, file, url }
   lastFrame: null,
-  refVideos: [],      // { name, url } 或 { name, link }
+  refImages: [],      // 参考图（独立入口）：{ name, file, url } 或 { name, link }
+  frameMode: 'frames', // frames=首尾帧 | images=参考图；服务商规定两者互斥
+  refVideos: [],      // { name, file, url } 或 { name, link }
   refAudios: [],
   source: null,       // { type:'script'|'video', id, title, label }
 };
@@ -1080,10 +1082,11 @@ function aivFormBody(models, meta) {
     return box;
   };
 
-  const refBlock = (kind, label, cap) => {
+  const refBlock = (kind, label, cap, opts = {}) => {
     const list = AIV_FORM[kind];
+    const disabled = !!opts.disabled;
     const listEl = el('div', {
-      class: 'aiv-refs',
+      class: 'aiv-refs' + (disabled ? ' off' : ''),
       title: kind === 'refVideos'
         ? '仅支持 mp4、单段 ≤25MB、总时长 ≤15s；服务商按输入视频秒数额外计费'
         : '最多 3 段、总时长 ≤15s',
@@ -1093,9 +1096,11 @@ function aivFormBody(models, meta) {
             el('b', {}, r.name || r.link),
             el('button', { type: 'button', title: '移除', onclick: () => { list.splice(i, 1); renderAiVideoView(); } }, '×'),
           ))
-        : [el('span', { class: 'aiv-ref-empty' }, kind === 'refVideos'
-            ? (canVideos ? '可选，最多 5 段' : `${cur.label} 不支持参考视频`)
-            : '可选，最多 3 段')]),
+        : [el('span', { class: 'aiv-ref-empty' }, disabled
+            ? '首尾帧模式下不发送音频'
+            : (kind === 'refVideos'
+              ? (canVideos ? '可选，最多 5 段' : `${cur.label} 不支持参考视频`)
+              : '可选，最多 3 段'))]),
     );
     const urlInput = el('input', { class: 'aiv-url', placeholder: '粘贴公网 URL 后回车' });
     const urlWrap = el('div', { class: 'aiv-urlwrap', style: { display: 'none' } }, urlInput);
@@ -1116,14 +1121,21 @@ function aivFormBody(models, meta) {
         if (!open) urlInput.focus();
       },
     }, '＋链接');
+    const guard = fn => (...args) => {
+      if (disabled) return toast(opts.reason || '当前模式不可用', 'err', 4000);
+      return fn(...args);
+    };
     const fileBtn = el('button', {
-      class: 'aiv-mini', type: 'button',
-      onclick: () => pickRef(kind),
+      class: 'aiv-mini' + (disabled ? ' off' : ''), type: 'button',
+      onclick: guard(() => pickRef(kind)),
     }, `＋上传 ${list.length}/${cap}`);
+    linkBtn.classList.toggle('off', disabled);
+    linkBtn.onclick = guard(linkBtn.onclick);
 
-    return el('div', { class: 'aiv-refblock' },
+    return el('div', { class: 'aiv-refblock' + (disabled ? ' is-off' : '') },
       el('div', { class: 'aiv-ref-head' },
         el('label', {}, label),
+        disabled ? el('em', { class: 'aiv-cap' }, '（与首尾帧互斥）') : null,
         el('span', { style: { flex: 1 } }),
         fileBtn, linkBtn,
       ),
@@ -1131,6 +1143,20 @@ function aivFormBody(models, meta) {
       urlWrap,
     );
   };
+
+  /* ---- 参考图（独立入口；服务商规定与首尾帧互斥）---- */
+  const frameMode = AIV_FORM.frameMode === 'images' ? 'images' : 'frames';
+  const imgCap = cur.maxImages || 5;
+  const imgUrlInput = el('input', { class: 'aiv-url', placeholder: '粘贴公网图片 URL 后回车' });
+  const imgUrlWrap = el('div', { class: 'aiv-urlwrap', style: { display: 'none' } }, imgUrlInput);
+  const addImgByUrl = () => {
+    const v = imgUrlInput.value.trim();
+    if (!/^https?:\/\//i.test(v)) return toast('请填 http(s) 开头的公网地址', 'err');
+    if (AIV_FORM.refImages.length >= imgCap) return toast(`最多 ${imgCap} 张`, 'err');
+    AIV_FORM.refImages.push({ name: `图片链接 ${AIV_FORM.refImages.length + 1}`, link: v });
+    renderAiVideoView();
+  };
+  imgUrlInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addImgByUrl(); } });
 
   const ratioSel = el('select', { onchange: e => { AIV_FORM.aspectRatio = e.target.value; } },
     ...['9:16', '16:9', '1:1', '4:3', '3:4'].map(v => el('option', { value: v, selected: AIV_FORM.aspectRatio === v }, v)));
@@ -1167,11 +1193,52 @@ function aivFormBody(models, meta) {
     !configured ? el('p', { class: 'sethint' }, '管理员请在「系统设置 → AI 视频」里填 grsai API Key；与 AI 脚本拆解的 Key 相同即可复用。') : null,
     el('div', { class: 'aiv-grid' },
       el('div', { class: 'aiv-media' },
-        el('div', { class: 'aiv-ref-head' }, el('label', {}, '起始画面')),
-        el('div', { class: 'aiv-frames' }, frameBox('firstFrame', '首帧'), frameBox('lastFrame', '尾帧')),
+        el('div', { class: 'aiv-ref-head' },
+          el('div', { class: 'aiv-mode' },
+            el('button', {
+              class: 'aiv-mode-btn' + (frameMode === 'frames' ? ' on' : ''), type: 'button',
+              title: '指定首帧 / 尾帧（首尾帧与参考图、参考音频互斥）',
+              onclick: () => { AIV_FORM.frameMode = 'frames'; renderAiVideoView(); },
+            }, '首尾帧'),
+            el('button', {
+              class: 'aiv-mode-btn' + (frameMode === 'images' ? ' on' : ''), type: 'button',
+              title: `独立参考图，最多 ${imgCap} 张（与首尾帧互斥）`,
+              onclick: () => { AIV_FORM.frameMode = 'images'; renderAiVideoView(); },
+            }, '参考图'),
+          ),
+          el('span', { style: { flex: 1 } }),
+          frameMode === 'images'
+            ? el('button', {
+                class: 'aiv-mini', type: 'button', title: '用公网图片 URL 添加',
+                onclick: () => {
+                  const open = imgUrlWrap.style.display !== 'none';
+                  imgUrlWrap.style.display = open ? 'none' : 'block';
+                  if (!open) imgUrlInput.focus();
+                },
+              }, '＋链接')
+            : null,
+        ),
+        frameMode === 'frames'
+          ? el('div', { class: 'aiv-frames' }, frameBox('firstFrame', '首帧'), frameBox('lastFrame', '尾帧'))
+          : el('div', { class: 'aiv-imgs' },
+              ...AIV_FORM.refImages.map((r, i) => el('span', { class: 'aiv-img', title: r.name || '' },
+                el('img', { src: mediaUrl(r.url || r.link || ''), alt: '' }),
+                el('button', {
+                  class: 'aiv-x', type: 'button', title: '移除',
+                  onclick: e => { e.stopPropagation(); AIV_FORM.refImages.splice(i, 1); renderAiVideoView(); },
+                }, '×'),
+              )),
+              AIV_FORM.refImages.length < imgCap
+                ? el('button', { class: 'aiv-img aiv-img-add', type: 'button', title: '添加参考图', onclick: () => pickRefImage() }, '+')
+                : null,
+            ),
+        frameMode === 'images' ? imgUrlWrap : null,
       ),
       refBlock('refVideos', '参考视频', 5),
-      refBlock('refAudios', '参考音频', 3),
+      refBlock('refAudios', '参考音频', 3, {
+        disabled: frameMode === 'frames',
+        reason: '首尾帧与参考音频互斥：切到「参考图」模式即可添加音频',
+      }),
     ),
     prompt,
     el('div', { class: 'aiv-params' },
@@ -1229,6 +1296,10 @@ function aivQueueBody() {
         el('div', { class: 'aiv-job-top' },
           el('span', { class: 'pill ' + st.cls }, st.label),
           el('b', {}, `${j.modelLabel} · ${j.params?.resolution || ''} · ${j.params?.duration || ''}s`),
+          j.params?.refImages?.length
+            ? el('span', { class: 'pill', title: (j.params.refImages || []).map(x => x.name || x.path || x).join('、') },
+                `参考图 ×${j.params.refImages.length}`)
+            : null,
           j.params?.refVideos?.length
             ? el('span', { class: 'pill', title: (j.params.refVideos || []).map(x => x.name || x.path || x).join('、') },
                 `参考视频 ×${j.params.refVideos.length}`)
@@ -1297,6 +1368,25 @@ async function pickRef(kind) {
   input.click();
 }
 
+async function pickRefImage() {
+  const meta = S.aivideoMeta?.models?.[AIV_FORM.model] || {};
+  const cap = meta.maxImages || 5;
+  if (AIV_FORM.refImages.length >= cap) return toast(`最多 ${cap} 张参考图`, 'err');
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/bmp';
+  input.onchange = async () => {
+    const f = input.files?.[0];
+    if (!f) return;
+    try {
+      const r = await aivUpload(f, 'image');
+      AIV_FORM.refImages.push({ name: f.name, file: r.name, url: r.url });
+      renderAiVideoView();
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  input.click();
+}
+
 async function aivUpload(file, kind) {
   const fd = new FormData();
   fd.append('file', file);
@@ -1316,7 +1406,10 @@ async function prefillAiFrom({ scriptId, videoId, includeVideo = false, label = 
       method: 'POST', body: { scriptId, videoId, includeVideo },
     });
     AIV_FORM.prompt = r.prompt || AIV_FORM.prompt;
-    if (r.firstFrame) AIV_FORM.firstFrame = r.firstFrame;
+    if (r.firstFrame) {
+      AIV_FORM.firstFrame = r.firstFrame;
+      AIV_FORM.frameMode = 'frames';   // 预填的是首帧，回到首尾帧模式才会被发送
+    }
     if (r.refVideos?.length) AIV_FORM.refVideos = r.refVideos.slice(0, 5);
     AIV_FORM.source = {
       type: r.source?.type || (scriptId ? 'script' : 'video'),
@@ -1347,10 +1440,14 @@ async function submitAiVideo(btn) {
         resolution: AIV_FORM.resolution,
         duration: AIV_FORM.duration,
         aspectRatio: AIV_FORM.aspectRatio,
-        firstFrame: AIV_FORM.firstFrame?.name || null,
-        lastFrame: AIV_FORM.lastFrame?.name || null,
+        frameMode: AIV_FORM.frameMode,
+        firstFrame: AIV_FORM.frameMode === 'frames' ? (AIV_FORM.firstFrame?.file || AIV_FORM.firstFrame?.name || null) : null,
+        lastFrame: AIV_FORM.frameMode === 'frames' ? (AIV_FORM.lastFrame?.file || AIV_FORM.lastFrame?.name || null) : null,
+        refImages: AIV_FORM.refImages.map(x => x.link || x.file || x.url || x.name),
         refVideos: AIV_FORM.refVideos.map(x => x.link || x.file || x.path || x.url || x.name),
-        refAudios: AIV_FORM.refAudios.map(x => x.link || x.file || x.path || x.url || x.name),
+        refAudios: AIV_FORM.frameMode === 'images'
+          ? AIV_FORM.refAudios.map(x => x.link || x.file || x.path || x.url || x.name)
+          : [],
         sourceType: AIV_FORM.source?.type || 'manual',
         sourceId: AIV_FORM.source?.id || null,
       },
