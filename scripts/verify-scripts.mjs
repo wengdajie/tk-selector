@@ -897,6 +897,70 @@ ok(genCall && genCall.body.model === 'wan-3.0' && genCall.body.resolution === '4
   '请求体字段符合 grsai 规范');
 ok(String(genCall?.body.firstFrame || '').startsWith('data:image/'),
   '首帧按 base64 data URL 传给服务商');
+ok(avInit.data.models['agnes-video-2.5'].supports.framesExclusiveWithAudio === true,
+  'agnes 首尾帧与参考音频互斥标记正确（否则会 400）');
+
+/* ---- 参考视频必须真的进请求体（曾经因传原始文件名被静默丢弃） ---- */
+const rvFd = new FormData();
+rvFd.append('file', new Blob([fs.readFileSync(aivSample)], { type: 'video/mp4' }), '参考片段.mp4');
+const rvUpRes = await fetch(`${BASE}/api/aivideo/upload?kind=video`, {
+  method: 'POST', headers: { 'x-user-id': uid }, body: rvFd,
+});
+const rvUp = await rvUpRes.json();
+ok(rvUpRes.status === 200 && !!rvUp.name, '参考视频上传成功', rvUp.name || '');
+
+// 服务商只支持 mp4、总时长 ≤15s：在入口就拦下，避免「传了但被忽略/被拒」
+const movFd = new FormData();
+movFd.append('file', new Blob([Buffer.from('x')], { type: 'video/quicktime' }), 'clip.mov');
+const movRes = await fetch(`${BASE}/api/aivideo/upload?kind=video`, {
+  method: 'POST', headers: { 'x-user-id': uid }, body: movFd,
+});
+const movJson = await movRes.json().catch(() => ({}));
+ok(movRes.status === 400 && String(movJson.error || '').includes('mp4'),
+  '参考视频非 mp4 被拒并给出明确提示', `${movRes.status} ${movJson.error || ''}`);
+
+const longMp4 = path.join(tmp, 'long-ref.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=12', '-t', '18',
+  '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', longMp4]);
+const longFd = new FormData();
+longFd.append('file', new Blob([fs.readFileSync(longMp4)], { type: 'video/mp4' }), 'long.mp4');
+const longRes = await fetch(`${BASE}/api/aivideo/upload?kind=video`, {
+  method: 'POST', headers: { 'x-user-id': uid }, body: longFd,
+});
+const longJson = await longRes.json().catch(() => ({}));
+ok(longRes.status === 400 && String(longJson.error || '').includes('15'),
+  '参考视频超过 15s 被拒并提示裁剪', `${longRes.status} ${longJson.error || ''}`);
+
+const refJob = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: {
+    model: 'agnes-video-2.5', prompt: '参考视频同款运镜与节奏', resolution: '720p', duration: 4,
+    refVideos: [{ name: '参考片段.mp4', file: rvUp.name, url: rvUp.url }],
+  },
+});
+ok(refJob.status === 200, '带参考视频的任务可提交', String(refJob.status));
+
+let refGen = null;
+for (let i = 0; i < 40; i++) {
+  refGen = aivCalls.find(c => c.type === 'generate' && String(c.body.prompt || '').includes('参考视频同款运镜'));
+  if (refGen) break;
+  await sleep(1000);
+}
+ok(!!refGen, '带参考视频的任务已真正发往服务商');
+ok(Array.isArray(refGen?.body.videos) && refGen.body.videos.length === 1,
+  '请求体包含 1 段参考视频（不再被静默丢弃）', JSON.stringify((refGen?.body.videos || []).map(v => String(v.url).slice(0, 22))));
+ok(String(refGen?.body.videos?.[0]?.url || '').startsWith('data:video/mp4'),
+  '参考视频以 base64 data URL 传给服务商');
+ok(refGen?.body.videos?.[0]?.requireAudio === 'false',
+  'agnes 的 videos 项带必填 requireAudio 字段');
+
+const badRef = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: { model: 'agnes-video-2.5', prompt: 'x', resolution: '720p', duration: 4, refVideos: ['不存在的素材.mp4'] },
+});
+ok(badRef.status === 400 && String(badRef.data.error || '').includes('参考素材'),
+  '参考素材解析不到时明确报错（不再静默丢弃）', `${badRef.status} ${badRef.data?.error || ''}`);
 
 const avFileRes = await fetch(`${BASE}/api/aivideo/jobs/${avJob.id}/file?t=${encodeURIComponent(mediaToken)}`);
 const avBytes = Buffer.from(await avFileRes.arrayBuffer());

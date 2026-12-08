@@ -8,3 +8,7 @@ Thumbs.db
 dist/
 .tmp-mb/
 .tmp-*/
+
+# 推广片产物（体积大，不入库）
+promo/out/
+.workbuddy/

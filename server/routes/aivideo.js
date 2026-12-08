@@ -31,9 +31,11 @@ fs.mkdirSync(refsDir, { recursive: true });
 
 const KINDS = {
   image: { exts: ['.png', '.jpg', '.jpeg', '.webp', '.bmp'], maxMb: 10 },
-  video: { exts: ['.mp4', '.mov', '.webm'], maxMb: 40 },
+  // 服务商只支持 mp4；base64 会膨胀 1/3，所以单段限 25MB
+  video: { exts: ['.mp4'], maxMb: 25 },
   audio: { exts: ['.mp3', '.wav', '.m4a', '.aac', '.ogg'], maxMb: 15 },
 };
+const REF_VIDEO_MAX_SEC = 15;   // 文档：参考视频总时长 ≤15s
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -45,7 +47,11 @@ const upload = multer({
     const kind = KINDS[String(req.query.kind || '')];
     const ext = path.extname(file.originalname).toLowerCase();
     if (!kind) return cb(Object.assign(new Error('kind 必须是 image / video / audio'), { status: 400 }));
-    if (!kind.exts.includes(ext)) return cb(Object.assign(new Error(`该类型不支持 ${ext}`), { status: 400 }));
+    if (!kind.exts.includes(ext)) {
+      return cb(Object.assign(new Error(kind === KINDS.video
+        ? '参考视频仅支持 mp4（服务商限制），请先转成 mp4 再上传'
+        : `该类型不支持 ${ext}`), { status: 400 }));
+    }
     cb(null, true);
   },
 });
@@ -57,7 +63,7 @@ const mimeOf = ext => ({
 }[ext] || 'application/octet-stream');
 
 /* ---------------- 参考素材 ---------------- */
-r.post('/aivideo/upload', requireUser, upload.single('file'), (req, res) => {
+r.post('/aivideo/upload', requireUser, upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: '没有收到文件' });
   const kind = String(req.query.kind || '');
   const cap = KINDS[kind];
@@ -65,6 +71,18 @@ r.post('/aivideo/upload', requireUser, upload.single('file'), (req, res) => {
     try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     return res.status(400).json({ error: `文件超过 ${cap.maxMb}MB（${kind}）` });
   }
+  // 参考视频还要过一遍时长：超过 15s 服务商会拒绝（或按更长时长计费）
+  if (kind === 'video') {
+    try {
+      const info = await media.probe(req.file.path);
+      const dur = Number(info?.duration) || 0;
+      if (dur > REF_VIDEO_MAX_SEC + 0.5) {
+        try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+        return res.status(400).json({ error: `参考视频时长 ${dur.toFixed(1)}s 超过 ${REF_VIDEO_MAX_SEC}s 限制，请先裁剪` });
+      }
+    } catch { /* 探测失败不拦，交给服务商校验 */ }
+  }
+
   const name = path.basename(req.file.path);
   try {
     fs.renameSync(req.file.path, path.join(refsDir, name));
@@ -161,19 +179,31 @@ r.post('/aivideo/prefill', requireUser, async (req, res) => {
 /* ---------------- 任务 ---------------- */
 function normRefs(v, kind) {
   const cap = kind === 'video' ? 5 : 3;
-  if (!Array.isArray(v)) return [];
-  return v.slice(0, cap).map(item => {
-    const raw = typeof item === 'string' ? item : item?.path;
-    if (!raw) return null;
-    // 直接给公网 URL：服务商自己去拉（要求可公网访问）
-    if (/^https?:\/\//i.test(raw)) {
-      return { url: raw, name: String(item?.name || raw).slice(0, 120) };
+  if (v == null) return [];
+  if (!Array.isArray(v)) throw Object.assign(new Error('参考素材格式不正确'), { status: 400 });
+  const out = [];
+  const bad = [];
+  for (const item of v.slice(0, cap)) {
+    if (!item) continue;
+    // 前端可能传：服务端文件名 / 预填的 path / /api/aivideo/refs/xxx / 公网 URL
+    const raw = typeof item === 'string'
+      ? item
+      : (item.path || item.file || item.url || item.name || '');
+    if (!raw) { bad.push('(空)'); continue; }
+    const s = String(raw);
+    if (/^https?:\/\//i.test(s)) {
+      out.push({ url: s, name: String((typeof item === 'object' && item.name) || s).slice(0, 120) });
+      continue;
     }
-    const name = path.basename(String(raw));
-    const abs = path.join(refsDir, name);
-    if (!fs.existsSync(abs)) return null;
-    return { path: name, name: String(item?.name || name).slice(0, 120) };
-  }).filter(Boolean);
+    const name = path.basename(s.split('?')[0]);
+    if (!fs.existsSync(path.join(refsDir, name))) { bad.push(s.slice(0, 60)); continue; }
+    out.push({ path: name, name: String((typeof item === 'object' && item.name) || name).slice(0, 120) });
+  }
+  // 以前这里会把解析不到的素材静默丢掉，导致「参考视频没生效」却毫无提示；现在直接报错
+  if (bad.length) {
+    throw Object.assign(new Error(`参考素材不存在或已被清理：${bad.join('、')}，请重新上传后再提交`), { status: 400 });
+  }
+  return out;
 }
 
 r.post('/aivideo/jobs', requireUser, async (req, res) => {

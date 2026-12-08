@@ -41,7 +41,8 @@ const MODELS = {
     note: '全模态参考（图/视频/音频）· 最长 12s · 720p/1080p/2K',
     resolutions: ['720p', '1080p', '2k'],
     maxDuration: 12,
-    supports: { firstFrame: true, lastFrame: true, audios: true, videos: true, framesExclusiveWithAudio: false },
+    // 文档：firstFrame / lastFrame 与 images、audios 互斥（videos 不受限）
+    supports: { firstFrame: true, lastFrame: true, audios: true, videos: true, framesExclusiveWithAudio: true, videosRequireFlag: true },
   },
 };
 
@@ -130,6 +131,20 @@ function fileToDataUrl(relOrAbs) {
   return `data:${mime};base64,${fs.readFileSync(abs).toString('base64')}`;
 }
 
+/** 把一条参考素材归一成「公网 URL 或 base64 data URL」 */
+function refSource(x) {
+  if (typeof x === 'string') {
+    if (/^https?:\/\//i.test(x)) return x;   // 公网地址：让服务商自己拉
+    return fileToDataUrl(x);                 // 本地文件名 → base64
+  }
+  if (x && typeof x === 'object') {
+    if (x.url && /^https?:\/\//i.test(String(x.url))) return String(x.url);
+    const rel = x.path || x.file || (x.url ? path.basename(String(x.url)) : '');
+    if (rel) return fileToDataUrl(rel);
+  }
+  return '';
+}
+
 /** 按模型能力组装请求体（字段参考 grsai 文档） */
 function buildBody(job) {
   const p = safeJson(job.params);
@@ -146,10 +161,17 @@ function buildBody(job) {
 
   const first = p.firstFrame ? fileToDataUrl(p.firstFrame) : '';
   const last = p.lastFrame ? fileToDataUrl(p.lastFrame) : '';
-  const audios = (p.refAudios || []).filter(Boolean)
-    .map(x => (x && typeof x === 'object' && x.url) ? x.url : fileToDataUrl(typeof x === 'string' ? x : x.path));
-  const videos = (p.refVideos || []).filter(Boolean)
-    .map(x => ({ url: (x && typeof x === 'object' && x.url) ? x.url : fileToDataUrl(typeof x === 'string' ? x : x.path) }));
+  const audios = (p.refAudios || []).filter(Boolean).map(refSource).filter(Boolean);
+  // wan 文档：videos 项只认 url；agnes 文档：url + requireAudio（必填，字符串）
+  const videos = (p.refVideos || []).filter(Boolean).map(x => {
+    const url = refSource(x);
+    if (!url) return null;
+    const item = { url };
+    if (caps.videosRequireFlag) item.requireAudio = String((x && x.requireAudio) ?? 'false');
+    return item;
+  }).filter(Boolean);
+
+  console.log(`[aivideo] 出站 ${job.id} ${job.model} first=${first ? 'y' : 'n'} last=${last ? 'y' : 'n'} videos=${videos.length} audios=${audios.length}`);
 
   if (job.model === 'minimax-h3') {
     const imgs = [first, last].filter(Boolean);
@@ -160,7 +182,7 @@ function buildBody(job) {
 
   if (first) body.firstFrame = first;
   if (last) body.lastFrame = last;
-  // wan 文档标注首/尾帧与 audios 互斥：同时传会 400，按文档取舍
+  // 文档标注首/尾帧与 audios 互斥：同时传会 400，按文档取舍
   if (audios.length && !(caps.framesExclusiveWithAudio && (first || last))) body.audios = audios;
   if (videos.length) body.videos = videos;
   return body;

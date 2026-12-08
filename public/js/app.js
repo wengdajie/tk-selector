@@ -1082,7 +1082,12 @@ function aivFormBody(models, meta) {
 
   const refBlock = (kind, label, cap) => {
     const list = AIV_FORM[kind];
-    const listEl = el('div', { class: 'aiv-refs' },
+    const listEl = el('div', {
+      class: 'aiv-refs',
+      title: kind === 'refVideos'
+        ? '仅支持 mp4、单段 ≤25MB、总时长 ≤15s；服务商按输入视频秒数额外计费'
+        : '最多 3 段、总时长 ≤15s',
+    },
       ...(list.length
         ? list.map((r, i) => el('span', { class: 'aiv-ref' },
             el('b', {}, r.name || r.link),
@@ -1224,6 +1229,14 @@ function aivQueueBody() {
         el('div', { class: 'aiv-job-top' },
           el('span', { class: 'pill ' + st.cls }, st.label),
           el('b', {}, `${j.modelLabel} · ${j.params?.resolution || ''} · ${j.params?.duration || ''}s`),
+          j.params?.refVideos?.length
+            ? el('span', { class: 'pill', title: (j.params.refVideos || []).map(x => x.name || x.path || x).join('、') },
+                `参考视频 ×${j.params.refVideos.length}`)
+            : null,
+          j.params?.refAudios?.length
+            ? el('span', { class: 'pill' }, `参考音频 ×${j.params.refAudios.length}`)
+            : null,
+          j.params?.firstFrame ? el('span', { class: 'pill' }, '首帧') : null,
           j.sourceType && j.sourceType !== 'manual'
             ? el('span', { class: 'pill' }, j.sourceType === 'script' ? '来自脚本' : '来自素材')
             : null,
@@ -1270,13 +1283,14 @@ async function pickRef(kind) {
   if (AIV_FORM[kind].length >= cap) return toast(`最多 ${cap} 个`, 'err');
   const input = document.createElement('input');
   input.type = 'file';
-  input.accept = kind === 'refVideos' ? 'video/mp4,video/quicktime,video/webm' : 'audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg';
+  input.accept = kind === 'refVideos' ? 'video/mp4' : 'audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg';
   input.onchange = async () => {
     const f = input.files?.[0];
     if (!f) return;
     try {
       const r = await aivUpload(f, kind === 'refVideos' ? 'video' : 'audio');
-      AIV_FORM[kind].push({ name: f.name, url: r.url });
+      // file = 服务端存储名（提交时必须用它，不能拿原始文件名，否则后端找不到文件会丢弃）
+      AIV_FORM[kind].push({ name: f.name, file: r.name, url: r.url });
       renderAiVideoView();
     } catch (e) { toast(e.message, 'err'); }
   };
@@ -1335,8 +1349,8 @@ async function submitAiVideo(btn) {
         aspectRatio: AIV_FORM.aspectRatio,
         firstFrame: AIV_FORM.firstFrame?.name || null,
         lastFrame: AIV_FORM.lastFrame?.name || null,
-        refVideos: AIV_FORM.refVideos.map(x => x.link || x.name),
-        refAudios: AIV_FORM.refAudios.map(x => x.link || x.name),
+        refVideos: AIV_FORM.refVideos.map(x => x.link || x.file || x.path || x.url || x.name),
+        refAudios: AIV_FORM.refAudios.map(x => x.link || x.file || x.path || x.url || x.name),
         sourceType: AIV_FORM.source?.type || 'manual',
         sourceId: AIV_FORM.source?.id || null,
       },
