@@ -2504,3 +2504,15 @@ select { appearance: none; cursor: pointer; }
 .aiv-refblock.is-off { opacity: .62; }
 .aiv-mini.off { opacity: .5; cursor: not-allowed; }
 .aiv-refs.off { border-style: dashed; background: transparent; }
+
+/* 上传中状态：转圈 + 药丸/缩略图占位 */
+.aiv-spin {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--brand);
+  animation: aivspin .8s linear infinite; display: inline-block;
+}
+@keyframes aivspin { to { transform: rotate(360deg); } }
+.aiv-ref.loading { color: var(--tx3); }
+.aiv-img-busy { cursor: default; }
+.aiv-frame.busy { cursor: default; border-style: solid; }
+.aiv-frame.busy .aiv-frame-ph { color: var(--brand); }

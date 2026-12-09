@@ -1070,11 +1070,17 @@ function aivFormBody(models, meta) {
 
   const frameBox = (which, label) => {
     const curRef = AIV_FORM[which];
-    const box = el('div', { class: 'aiv-frame' + (curRef ? ' has' : ''), title: label, onclick: () => pickFrame(which) },
-      curRef
-        ? el('img', { src: mediaUrl(curRef.url || curRef.link || ''), alt: '' })
-        : el('div', { class: 'aiv-frame-ph' }, el('b', {}, '+'), el('span', {}, label)),
-      curRef ? el('button', {
+    const busy = !!curRef?.uploading;
+    const box = el('div', {
+      class: 'aiv-frame' + (curRef ? ' has' : '') + (busy ? ' busy' : ''),
+      title: label, onclick: () => { if (!busy) pickFrame(which); },
+    },
+      busy
+        ? el('div', { class: 'aiv-frame-ph' }, el('i', { class: 'aiv-spin' }), el('span', {}, '上传中'))
+        : (curRef
+          ? el('img', { src: mediaUrl(curRef.url || curRef.link || ''), alt: '' })
+          : el('div', { class: 'aiv-frame-ph' }, el('b', {}, '+'), el('span', {}, label))),
+      curRef && !busy ? el('button', {
         class: 'aiv-x', type: 'button', title: '移除',
         onclick: e => { e.stopPropagation(); AIV_FORM[which] = null; renderAiVideoView(); },
       }, '×') : null,
@@ -1092,10 +1098,15 @@ function aivFormBody(models, meta) {
         : '最多 3 段、总时长 ≤15s',
     },
       ...(list.length
-        ? list.map((r, i) => el('span', { class: 'aiv-ref' },
-            el('b', {}, r.name || r.link),
-            el('button', { type: 'button', title: '移除', onclick: () => { list.splice(i, 1); renderAiVideoView(); } }, '×'),
-          ))
+        ? list.map((r, i) => (r && r.uploading)
+            ? el('span', { class: 'aiv-ref loading' },
+                el('i', { class: 'aiv-spin' }),
+                el('b', {}, `${r.name || '素材'} 上传中…`),
+              )
+            : el('span', { class: 'aiv-ref' },
+                el('b', {}, r.name || r.link),
+                el('button', { type: 'button', title: '移除', onclick: () => { list.splice(i, 1); renderAiVideoView(); } }, '×'),
+              ))
         : [el('span', { class: 'aiv-ref-empty' }, disabled
             ? '首尾帧模式下不发送音频'
             : (kind === 'refVideos'
@@ -1172,11 +1183,15 @@ function aivFormBody(models, meta) {
     oninput: e => { AIV_FORM.prompt = e.target.value; },
   }, AIV_FORM.prompt || '');
 
+  const pending = aivPendingCount();
   const submit = el('button', {
     class: 'btn btn-primary', type: 'button',
-    disabled: !configured,
+    disabled: !configured || pending > 0,
+    title: pending ? '参考素材还在上传，完成后才能提交' : '',
     onclick: e => submitAiVideo(e.currentTarget),
-  }, configured ? '开始生成（排队）' : '先在设置里填 API Key');
+  }, !configured
+    ? '先在设置里填 API Key'
+    : (pending ? `素材上传中…（${pending}）` : '开始生成（排队）'));
 
   return el('div', { class: 'aiv-form' },
     AIV_FORM.source
@@ -1221,13 +1236,15 @@ function aivFormBody(models, meta) {
         frameMode === 'frames'
           ? el('div', { class: 'aiv-frames' }, frameBox('firstFrame', '首帧'), frameBox('lastFrame', '尾帧'))
           : el('div', { class: 'aiv-imgs' },
-              ...AIV_FORM.refImages.map((r, i) => el('span', { class: 'aiv-img', title: r.name || '' },
-                el('img', { src: mediaUrl(r.url || r.link || ''), alt: '' }),
-                el('button', {
-                  class: 'aiv-x', type: 'button', title: '移除',
-                  onclick: e => { e.stopPropagation(); AIV_FORM.refImages.splice(i, 1); renderAiVideoView(); },
-                }, '×'),
-              )),
+              ...AIV_FORM.refImages.map((r, i) => (r && r.uploading)
+                ? el('span', { class: 'aiv-img aiv-img-busy', title: `${r.name || '图片'} 上传中` }, el('i', { class: 'aiv-spin' }))
+                : el('span', { class: 'aiv-img', title: r.name || '' },
+                    el('img', { src: mediaUrl(r.url || r.link || ''), alt: '' }),
+                    el('button', {
+                      class: 'aiv-x', type: 'button', title: '移除',
+                      onclick: e => { e.stopPropagation(); AIV_FORM.refImages.splice(i, 1); renderAiVideoView(); },
+                    }, '×'),
+                  )),
               AIV_FORM.refImages.length < imgCap
                 ? el('button', { class: 'aiv-img aiv-img-add', type: 'button', title: '添加参考图', onclick: () => pickRefImage() }, '+')
                 : null,
@@ -1248,7 +1265,9 @@ function aivFormBody(models, meta) {
       el('span', { style: { flex: 1 } }),
       submit,
     ),
-    el('p', { class: 'sethint aiv-foot-hint' }, '单条队列：生成中提交的任务会排队；出片后自动入库并复制一份到 NAS 的 exports/ai-video。'),
+    el('p', { class: 'sethint aiv-foot-hint' }, pending
+      ? `正在上传 ${pending} 个素材，上传完成后「开始生成」才可点击（避免提交时素材还没传到服务器）。`
+      : '单条队列：生成中提交的任务会排队；出片后自动入库并复制一份到 NAS 的 exports/ai-video。'),
   );
 }
 
@@ -1333,6 +1352,13 @@ function aivQueueBody() {
   return out;
 }
 
+function aivPendingCount() {
+  const frames = [AIV_FORM.firstFrame, AIV_FORM.lastFrame].filter(x => x && x.uploading).length;
+  const refs = ['refImages', 'refVideos', 'refAudios']
+    .reduce((n, k) => n + (AIV_FORM[k] || []).filter(x => x && x.uploading).length, 0);
+  return frames + refs;
+}
+
 async function pickFrame(which) {
   const input = document.createElement('input');
   input.type = 'file';
@@ -1340,11 +1366,20 @@ async function pickFrame(which) {
   input.onchange = async () => {
     const f = input.files?.[0];
     if (!f) return;
+    // 先占位显示「上传中」，避免用户以为没选上而提前提交
+    const temp = { name: f.name, uploading: true };
+    AIV_FORM[which] = temp;
+    renderAiVideoView();
     try {
       const r = await aivUpload(f, 'image');
-      AIV_FORM[which] = { name: r.name, url: r.url };
-      renderAiVideoView();
-    } catch (e) { toast(e.message, 'err'); }
+      temp.file = r.name;
+      temp.url = r.url;
+      delete temp.uploading;
+    } catch (e) {
+      if (AIV_FORM[which] === temp) AIV_FORM[which] = null;
+      toast(e.message, 'err', 6000);
+    }
+    renderAiVideoView();
   };
   input.click();
 }
@@ -1358,12 +1393,21 @@ async function pickRef(kind) {
   input.onchange = async () => {
     const f = input.files?.[0];
     if (!f) return;
+    const temp = { name: f.name, uploading: true };
+    AIV_FORM[kind].push(temp);
+    renderAiVideoView();
     try {
       const r = await aivUpload(f, kind === 'refVideos' ? 'video' : 'audio');
       // file = 服务端存储名（提交时必须用它，不能拿原始文件名，否则后端找不到文件会丢弃）
-      AIV_FORM[kind].push({ name: f.name, file: r.name, url: r.url });
-      renderAiVideoView();
-    } catch (e) { toast(e.message, 'err'); }
+      temp.file = r.name;
+      temp.url = r.url;
+      delete temp.uploading;
+    } catch (e) {
+      const i = AIV_FORM[kind].indexOf(temp);
+      if (i >= 0) AIV_FORM[kind].splice(i, 1);
+      toast(e.message, 'err', 6000);
+    }
+    renderAiVideoView();
   };
   input.click();
 }
@@ -1378,11 +1422,20 @@ async function pickRefImage() {
   input.onchange = async () => {
     const f = input.files?.[0];
     if (!f) return;
+    const temp = { name: f.name, uploading: true };
+    AIV_FORM.refImages.push(temp);
+    renderAiVideoView();
     try {
       const r = await aivUpload(f, 'image');
-      AIV_FORM.refImages.push({ name: f.name, file: r.name, url: r.url });
-      renderAiVideoView();
-    } catch (e) { toast(e.message, 'err'); }
+      temp.file = r.name;
+      temp.url = r.url;
+      delete temp.uploading;
+    } catch (e) {
+      const i = AIV_FORM.refImages.indexOf(temp);
+      if (i >= 0) AIV_FORM.refImages.splice(i, 1);
+      toast(e.message, 'err', 6000);
+    }
+    renderAiVideoView();
   };
   input.click();
 }
@@ -1428,6 +1481,8 @@ async function prefillAiFrom({ scriptId, videoId, includeVideo = false, label = 
 }
 
 async function submitAiVideo(btn) {
+  const pending = aivPendingCount();
+  if (pending) return toast(`还有 ${pending} 个素材在上传，请等上传完成再提交`, 'err', 5000);
   if (!AIV_FORM.prompt.trim()) return toast('请填写提示词', 'err');
   btn.disabled = true;
   btn.textContent = '提交中…';

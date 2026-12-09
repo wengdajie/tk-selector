@@ -1040,6 +1040,9 @@ ok(avApp.includes("prefillAiFrom({ scriptId") && avApp.includes("prefillAiFrom({
 ok(avApp.includes('savePathAbs') && avApp.includes('已存 NAS'), '成片展示 NAS 保存路径');
 ok(avApp.includes('来自脚本') && avApp.includes('来自素材'), '任务行标注来源（脚本 / 素材）');
 ok(avApp.includes('AIV_FORM.source = null'), '提交后清空来源，避免下次误标');
+// v1.21.1：素材上传未完成时禁止提交（否则请求里没有参考素材）
+ok(avApp.includes('aivPendingCount') && avApp.includes('素材上传中') && avApp.includes('还在上传'),
+  '上传中的素材会占位并阻止提前提交');
 ok(!avHtml.includes('data-view="rank"') && !avApp.includes('loadRank'),
   'Kalodata 榜单模块已彻底移除');
 

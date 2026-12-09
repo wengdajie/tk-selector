@@ -49,7 +49,8 @@ async function probe(file) {
       hasAudio: !!a,
     };
   } catch (e) {
-    console.warn('[media] ffprobe 失败，元数据降级为空:', path.basename(file), String(e.message).slice(0, 120));
+    const detail = String(e.stderr || e.message || '').trim().split('\n').slice(-2).join(' | ');
+    console.warn('[media] ffprobe 失败，元数据降级为空:', path.basename(file), detail.slice(0, 200));
     return null;
   }
 }

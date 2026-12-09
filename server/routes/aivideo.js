@@ -71,25 +71,26 @@ r.post('/aivideo/upload', requireUser, upload.single('file'), async (req, res) =
     try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     return res.status(400).json({ error: `文件超过 ${cap.maxMb}MB（${kind}）` });
   }
-  // 参考视频还要过一遍时长：超过 15s 服务商会拒绝（或按更长时长计费）
-  if (kind === 'video') {
-    try {
-      const info = await media.probe(req.file.path);
-      const dur = Number(info?.duration) || 0;
-      if (dur > REF_VIDEO_MAX_SEC + 0.5) {
-        try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
-        return res.status(400).json({ error: `参考视频时长 ${dur.toFixed(1)}s 超过 ${REF_VIDEO_MAX_SEC}s 限制，请先裁剪` });
-      }
-    } catch { /* 探测失败不拦，交给服务商校验 */ }
-  }
-
   const name = path.basename(req.file.path);
+  const dest = path.join(refsDir, name);
   try {
-    fs.renameSync(req.file.path, path.join(refsDir, name));
+    fs.renameSync(req.file.path, dest);
   } catch {
     try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     return res.status(500).json({ error: '保存参考素材失败' });
   }
+
+  // 参考视频再校验时长：超过 15s 服务商会拒绝（或按更长时长计费）。
+  // 注意要在 rename 之后探测：/data/tmp 上的临时文件偶发读不到（ffprobe 报 Command failed）
+  if (kind === 'video') {
+    const info = await media.probe(dest);
+    const dur = Number(info?.duration) || 0;
+    if (dur > REF_VIDEO_MAX_SEC + 0.5) {
+      try { fs.unlinkSync(dest); } catch { /* ignore */ }
+      return res.status(400).json({ error: `参考视频时长 ${dur.toFixed(1)}s 超过 ${REF_VIDEO_MAX_SEC}s 限制，请先裁剪` });
+    }
+  }
+
   res.json({ ok: true, kind, name, size: req.file.size, url: `/api/aivideo/refs/${encodeURIComponent(name)}` });
 });
 
