@@ -2516,3 +2516,59 @@ select { appearance: none; cursor: pointer; }
 .aiv-img-busy { cursor: default; }
 .aiv-frame.busy { cursor: default; border-style: solid; }
 .aiv-frame.busy .aiv-frame-ph { color: var(--brand); }
+
+/* ================= v1.22 AI 成片：队列 / 历史 切换 ================= */
+.aiv-body { display: flex; flex-direction: column; }
+.aiv-tabs {
+  display: flex; gap: 4px; padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.aiv-tab {
+  height: 34px; padding: 0 10px; border: 0; background: transparent;
+  color: var(--tx3); font-size: 12px; font-family: inherit; cursor: pointer;
+  border-bottom: 2px solid transparent; display: inline-flex; align-items: center; gap: 5px;
+}
+.aiv-tab:hover { color: var(--tx); }
+.aiv-tab.on { color: var(--brand); border-bottom-color: var(--brand); font-weight: 600; }
+.aiv-tab em {
+  font-style: normal; font-size: 10px; padding: 0 5px; border-radius: 99px;
+  background: var(--panel-2); color: var(--tx3);
+}
+.aiv-tab.on em { background: var(--brand-soft); color: var(--brand); }
+
+.aiv-hist {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 12px; padding: 14px;
+}
+.aiv-hcard {
+  display: flex; flex-direction: column; gap: 7px;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: var(--panel); padding: 8px;
+}
+.aiv-hcover {
+  position: relative; height: 208px; border-radius: 9px; overflow: hidden;
+  background: #10131b; cursor: pointer;
+}
+.aiv-hcover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.aiv-hdur {
+  position: absolute; right: 6px; bottom: 6px; font-size: 10px; line-height: 1.6;
+  padding: 0 5px; border-radius: 4px; background: rgba(0,0,0,.62); color: #fff;
+}
+.aiv-hplay {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  font-style: normal; font-size: 20px; color: #fff;
+  background: rgba(0,0,0,.28); opacity: 0; transition: opacity .15s;
+}
+.aiv-hcover:hover .aiv-hplay { opacity: 1; }
+.aiv-hinfo { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.aiv-hinfo b { font-size: 11.5px; }
+.aiv-hinfo span { font-size: 10px; color: var(--tx3); white-space: nowrap; }
+.aiv-hprompt {
+  margin: 0; min-height: 2.9em; font-size: 11px; color: var(--tx2); line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.aiv-hacts { display: flex; gap: 6px; }
+@media (max-width: 720px) {
+  .aiv-hist { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 10px; }
+  .aiv-hcover { height: 168px; }
+}

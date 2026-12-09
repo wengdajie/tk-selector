@@ -887,7 +887,8 @@ for (let i = 0; i < 40; i++) {
   await sleep(1000);
 }
 ok(avJob?.status === 'succeeded', '任务生成成功', avJob?.status + ' ' + (avJob?.error || ''));
-ok(!!avJob?.videoId, '出片已入库（有 videoId 才能预览/去素材库）');
+ok(!!avJob?.hasFile, '成片已保存到 AI 视频目录（不再入库）');
+ok(fs.existsSync(path.join(tmp, 'data', 'aivideo', 'out', `${avJob.id}.mp4`)), '成片文件落在 data/aivideo/out');
 ok(avJob?.usage?.input_video_duration === 3,
   '服务商 usage 已落库（input_video_duration>0 可确认参考视频被读取）', JSON.stringify(avJob?.usage));
 ok(avJob?.sourceType === 'video' && avJob?.sourceId === someVid, '任务记录来源（来自素材库）');
@@ -1019,7 +1020,8 @@ const avCoverRes = await fetch(`${BASE}/api/aivideo/jobs/${avJob.id}/cover?t=${e
 ok(avCoverRes.status === 200 && (avCoverRes.headers.get('content-type') || '').includes('image'),
   '成片封面已生成');
 const avLib = await call('/videos?space=library&limit=50', { uid });
-ok((avLib.data.items || []).some(v => v.source === 'aivideo'), '成片自动进入素材库（source=aivideo）');
+ok(!(avLib.data.items || []).some(v => v.source === 'aivideo'), '成片不再进入素材库（source=aivideo 应为空）');
+ok(String(avJob?.savePath || '').startsWith('exports/ai-video/'), '成片仍在 NAS exports/ai-video 留可浏览副本');
 
 const avHtml = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
 const avApp = fs.readFileSync(path.join(root, 'public', 'js', 'app.js'), 'utf8');
@@ -1045,6 +1047,15 @@ ok(avApp.includes('AIV_FORM.source = null'), '提交后清空来源，避免下�
 // v1.21.1：素材上传未完成时禁止提交（否则请求里没有参考素材）
 ok(avApp.includes('aivPendingCount') && avApp.includes('素材上传中') && avApp.includes('还在上传'),
   '上传中的素材会占位并阻止提前提交');
+// v1.22.0：成片不入素材库 + 历史成片入口
+const avLibSrc = fs.readFileSync(path.join(root, 'server', 'lib', 'aivideo.js'), 'utf8');
+ok(!avLibSrc.includes("space: 'library'") && !avLibSrc.includes('store.ingest'),
+  '成片不再写入素材库');
+ok(avLibSrc.includes("aivideo', 'out'") || avLibSrc.includes("aivideo/out"),
+  '成片保存在 data/aivideo/out');
+ok(avApp.includes('历史成片') && avApp.includes('aivHistoryBody') && avApp.includes('aiv-tabs'),
+  'AI 视频页有「生成队列 / 历史成片」切换');
+ok(!avApp.includes('去素材库'), '成片预览不再提供「去素材库」');
 ok(!avHtml.includes('data-view="rank"') && !avApp.includes('loadRank'),
   'Kalodata 榜单模块已彻底移除');
 

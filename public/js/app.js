@@ -81,6 +81,7 @@ const S = {
   aivideoMeta: null,
   aivideoJobs: [],
   aivideoQueue: null,
+  aivTab: 'queue',        // queue=生成队列 | history=历史成片
 };
 
 const VIEW_META = {
@@ -1004,7 +1005,7 @@ const AIV_STATUS = {
 async function loadAiVideo() {
   $('#view').replaceChildren(skeleton(4));
   try {
-    const [m, j] = await Promise.all([api('/aivideo/models'), api('/aivideo/jobs')]);
+    const [m, j] = await Promise.all([api('/aivideo/models'), api('/aivideo/jobs?limit=60')]);
     S.aivideoMeta = m;
     S.aivideoJobs = j.items || [];
     S.aivideoQueue = j.queue || null;
@@ -1024,11 +1025,13 @@ function startAivPoll() {
   aivPoll = setInterval(async () => {
     if (S.view !== 'aivideo') { clearInterval(aivPoll); aivPoll = null; return; }
     try {
-      const j = await api('/aivideo/jobs');
+      const j = await api('/aivideo/jobs?limit=60');
       S.aivideoJobs = j.items || [];
       S.aivideoQueue = j.queue || null;
       const box = document.getElementById('aivQueue');
       if (box) box.replaceChildren(...aivQueueBody());
+      const hist = document.getElementById('aivHist');
+      if (hist) hist.replaceChildren(aivHistoryBody());
     } catch { /* 轮询失败静默，下次再试 */ }
   }, 4000);
 }
@@ -1037,11 +1040,59 @@ function renderAiVideoView() {
   const meta = S.aivideoMeta || {};
   const models = meta.models || {};
   const view = $('#view');
+  const tab = S.aivTab === 'history' ? 'history' : 'queue';
+  const done = (S.aivideoJobs || []).filter(j => j.status === 'succeeded');
+
+  const tabs = el('div', { class: 'aiv-tabs' },
+    el('button', {
+      class: 'aiv-tab' + (tab === 'queue' ? ' on' : ''), type: 'button',
+      onclick: () => { S.aivTab = 'queue'; renderAiVideoView(); },
+    }, '生成队列'),
+    el('button', {
+      class: 'aiv-tab' + (tab === 'history' ? ' on' : ''), type: 'button',
+      onclick: () => { S.aivTab = 'history'; renderAiVideoView(); },
+    }, '历史成片', done.length ? el('em', {}, String(done.length)) : null),
+  );
+
   view.innerHTML = '';
   view.append(el('div', { class: 'aiv-page' },
-    panel('AI 视频生成', '首尾帧 + 参考视频 / 音频 · grsai 三个视频模型 · 单条队列出片', aivFormBody(models, meta)),
-    panel('生成队列', '同一时间只跑一条；出片后自动下载并存入素材库', el('div', { id: 'aivQueue' }, ...aivQueueBody())),
+    panel('AI 视频生成', '首尾帧 / 参考图 + 参考视频 / 音频 · grsai 三个视频模型 · 单条队列出片', aivFormBody(models, meta)),
+    panel('生成结果', '成片保存在本页与 NAS 的 exports/ai-video，不再进入素材库',
+      el('div', { class: 'aiv-body' },
+        tabs,
+        tab === 'queue'
+          ? el('div', { id: 'aivQueue' }, ...aivQueueBody())
+          : el('div', { id: 'aivHist' }, aivHistoryBody()),
+      )),
   ));
+}
+
+function aivHistoryBody() {
+  const done = (S.aivideoJobs || []).filter(j => j.status === 'succeeded');
+  if (!done.length) {
+    return emptyState({ icon: '▤', title: '还没有成片', message: '生成完成的视频会出现在这里，可直接预览或下载' });
+  }
+  return el('div', { class: 'aiv-hist' },
+    ...done.map(j => el('div', { class: 'aiv-hcard' },
+      el('div', { class: 'aiv-hcover', title: '预览', onclick: () => openAiJobPreview(j) },
+        el('img', {
+          src: mediaUrl(`/api/aivideo/jobs/${j.id}/cover`), alt: '', loading: 'lazy',
+          onerror: e => e.currentTarget.remove(),
+        }),
+        j.params?.duration ? el('span', { class: 'aiv-hdur' }, `${j.params.duration}s`) : null,
+        el('i', { class: 'aiv-hplay' }, '▶'),
+      ),
+      el('div', { class: 'aiv-hinfo' },
+        el('b', {}, `${j.modelLabel} · ${j.params?.resolution || ''}`),
+        el('span', {}, timeAgo(j.finishedAt || j.createdAt)),
+      ),
+      el('p', { class: 'aiv-hprompt', title: j.prompt || '' }, j.prompt || '（无提示词）'),
+      el('div', { class: 'aiv-hacts' },
+        el('button', { class: 'aiv-mini', type: 'button', onclick: () => openAiJobPreview(j) }, '预览'),
+        el('button', { class: 'aiv-mini', type: 'button', onclick: e => downloadAiJob(j, e.currentTarget) }, '下载'),
+      ),
+    )),
+  );
 }
 
 function aivFormBody(models, meta) {
@@ -1267,7 +1318,7 @@ function aivFormBody(models, meta) {
     ),
     el('p', { class: 'sethint aiv-foot-hint' }, pending
       ? `正在上传 ${pending} 个素材，上传完成后「开始生成」才可点击（避免提交时素材还没传到服务器）。`
-      : '单条队列：生成中提交的任务会排队；出片后自动入库并复制一份到 NAS 的 exports/ai-video。'),
+      : '单条队列：生成中提交的任务会排队；成片保存在本页「历史成片」，并复制一份到 NAS 的 exports/ai-video（不进素材库）。'),
   );
 }
 
@@ -1295,11 +1346,14 @@ function aivQueueBody() {
     out.push(el('p', { class: 'sethint' }, `队列中有 ${q.queued} 条等待生成…`));
   }
 
-  const done = jobs.filter(j => j.id !== running?.id);
-  if (!done.length && !running) {
-    out.push(emptyState({ icon: '✦', title: '还没有生成记录', message: '填好参数后点「开始生成」，第一条会立即开始' }));
+  const pendingJobs = jobs.filter(j => j.id !== running?.id && j.status !== 'succeeded');
+  if (!pendingJobs.length && !running) {
+    out.push(emptyState({
+      icon: '✦', title: '当前没有进行中的任务',
+      message: '填好参数后点「开始生成」；已完成的成片在「历史成片」里',
+    }));
   }
-  for (const j of done.slice(0, 20)) {
+  for (const j of pendingJobs.slice(0, 20)) {
     const st = AIV_STATUS[j.status] || { label: j.status, cls: '' };
     const pct = Math.max(3, Math.min(99, j.progress || 0));
     out.push(el('div', { class: 'aiv-job' },
@@ -1539,8 +1593,7 @@ function openAiJobPreview(job) {
       ),
     ),
     footer: [
-      el('button', { class: 'btn btn-ghost sm', type: 'button', onclick: e => downloadAiJob(job, e.currentTarget) }, '下载'),
-      el('button', { class: 'btn btn-primary sm', type: 'button', onclick: () => { closeModal(); switchView('library'); } }, '去素材库'),
+      el('button', { class: 'btn btn-primary sm', type: 'button', onclick: e => downloadAiJob(job, e.currentTarget) }, '下载'),
     ],
   });
 }

@@ -18,7 +18,7 @@ const { Readable } = require('stream');
 const db = require('../db');
 const config = require('../config');
 const settings = require('./settings');
-const store = require('./store');
+const media = require('./media');
 const { uuid } = require('./util');
 
 const MODELS = {
@@ -96,7 +96,8 @@ const shape = row => ({
   savePathAbs: row.save_path
     ? path.join(settings.getAiVideo().nasDataPath || config.dataDir, row.save_path)
     : null,
-  mediaPathAbs: row.result_path ? path.join(config.mediaDir, row.result_path) : null,
+  mediaPathAbs: jobFileAbs(row.result_path),
+  hasFile: !!jobFileAbs(row.result_path),
   createdBy: row.created_by,
   createdAt: row.created_at,
   startedAt: row.started_at,
@@ -247,43 +248,59 @@ async function downloadTo(url, dest) {
   } finally { clearTimeout(timer); }
 }
 
+/**
+ * 成片只保存在 AI 视频自己的目录（data/aivideo/out），**不进素材库**。
+ * 另外复制一份到 NAS 可浏览目录（data/exports/ai-video）。
+ */
 async function finish(job, result) {
   const url = result?.results?.[0]?.url;
   if (!url) throw new Error('服务商返回成功但没有成片地址');
-  const tmp = path.join(config.dataDir, 'tmp', `ai-${job.id}-${Date.now()}.mp4`);
-  const size = await downloadTo(url, tmp);
-  const { video, duplicate } = await store.ingest({
-    srcPath: tmp,
-    origName: `ai-${job.id}.mp4`,
-    space: 'library',
-    source: 'aivideo',
-    removeSource: true,
-    uploaderId: job.created_by,
-    title: `${MODELS[job.model]?.label || job.model} · ${String(job.prompt || '').slice(0, 40)}`,
-  });
-  // 额外落一份到「可浏览」目录：NAS File Station 里能直接看到成片
+  const outDir = path.join(config.dataDir, 'aivideo', 'out');
+  fs.mkdirSync(outDir, { recursive: true });
+  const rel = `aivideo/out/${job.id}.mp4`;
+  const dest = path.join(config.dataDir, rel);
+  const size = await downloadTo(url, dest);
+
+  // 抽首帧当封面（失败不影响成片）
+  let coverRel = null;
+  try {
+    const coverAbs = path.join(outDir, `${job.id}.jpg`);
+    await media.thumbnail(dest, coverAbs, Number(safeJson(job.params).duration) || 0);
+    if (fs.existsSync(coverAbs) && fs.statSync(coverAbs).size) coverRel = `aivideo/out/${job.id}.jpg`;
+  } catch (e) {
+    console.warn(`[aivideo] ${job.id} 封面生成失败:`, e.message);
+  }
+
+  // NAS 可浏览副本
   let saveRel = null;
   try {
     const cfg = settings.getAiVideo();
-    const dir = cfg.saveDir;
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const label = `${job.model}-${stamp}-${String(job.id).slice(0, 8)}`;
-    fs.mkdirSync(dir, { recursive: true });
-    const dest = path.join(dir, `${label}.mp4`);
-    const srcAbs = path.join(config.mediaDir, video.file_path);
-    await fs.promises.copyFile(srcAbs, dest);
-    saveRel = path.relative(config.dataDir, dest).split(path.sep).join('/');
-    console.log(`[aivideo] ${job.id} 已导出到 ${dest}`);
+    fs.mkdirSync(cfg.saveDir, { recursive: true });
+    const copy = path.join(cfg.saveDir, `${label}.mp4`);
+    await fs.promises.copyFile(dest, copy);
+    saveRel = path.relative(config.dataDir, copy).split(path.sep).join('/');
+    console.log(`[aivideo] ${job.id} 已复制到 ${copy}`);
   } catch (e) {
-    console.warn(`[aivideo] ${job.id} 导出副本失败（不影响入库）:`, e.message);
+    console.warn(`[aivideo] ${job.id} 复制到可浏览目录失败（不影响成片）:`, e.message);
   }
 
-  Q.setDone.run(video.file_path, video.thumb_path || null, saveRel,
+  Q.setDone.run(rel, coverRel, saveRel,
     result?.usage?.credits || null,
     result?.usage ? JSON.stringify(result.usage) : null,
     Date.now(), job.id);
-  console.log(`[aivideo] ${job.id} 成片入库（${(size / 1024 / 1024).toFixed(1)}MB，video ${video.id}${duplicate ? '，去重命中' : ''}）`);
-  return video;
+  console.log(`[aivideo] ${job.id} 成片已保存（${(size / 1024 / 1024).toFixed(1)}MB）→ ${rel}`);
+}
+
+/** 成片文件定位：新任务在 dataDir 下，旧任务（曾入库）在 mediaDir 下 */
+function jobFileAbs(rel) {
+  if (!rel) return null;
+  const direct = path.join(config.dataDir, rel);
+  if (fs.existsSync(direct)) return direct;
+  const legacy = path.join(config.mediaDir, rel);
+  if (fs.existsSync(legacy)) return legacy;
+  return null;
 }
 
 /* ---------------- 队列 ---------------- */
@@ -412,4 +429,4 @@ function start() {
   console.log('[aivideo] 单条队列启动');
 }
 
-module.exports = { MODELS, enqueue, cancel, list, snapshot, start, tick, state, shape };
+module.exports = { MODELS, enqueue, cancel, list, snapshot, start, tick, state, shape, jobFileAbs };

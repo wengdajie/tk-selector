@@ -269,30 +269,25 @@ r.post('/aivideo/jobs/:id/cancel', requireUser, (req, res) => {
   catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
-/** 成片：走 videos 的原片路径（入库时已生成缩略图并排了播放版） */
-function jobVideo(id) {
-  const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(id);
-  if (!row?.result_path) return { row, video: null };
-  const video = db.prepare('SELECT * FROM videos WHERE file_path = ?').get(row.result_path);
-  return { row, video };
-}
-
+/**
+ * 成片文件：新任务存在 data/aivideo/out（不进素材库），
+ * 旧任务曾入库，仍在 media/<space>/... —— 两者都用 jobFileAbs 兼容定位。
+ */
 r.get('/aivideo/jobs/:id/file', requireUser, (req, res) => {
-  const { video } = jobVideo(req.params.id);
-  if (!video) return res.status(404).json({ error: '成片还没生成或已被移动' });
-  const abs = path.join(config.mediaDir, video.file_path);
-  if (!fs.existsSync(abs)) return res.status(410).json({ error: '成片文件已被移动或删除' });
-  res.setHeader('Content-Type', video.mime || 'video/mp4');
+  const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(req.params.id);
+  if (!row?.result_path) return res.status(404).json({ error: '成片还没生成' });
+  const abs = aivideo.jobFileAbs(row.result_path);
+  if (!abs) return res.status(410).json({ error: '成片文件已被移动或删除' });
+  res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.sendFile(abs);
 });
 
 r.get('/aivideo/jobs/:id/cover', requireUser, (req, res) => {
-  const { row } = jobVideo(req.params.id);
-  if (!row?.cover_path) return res.status(404).json({ error: '封面还没生成' });
-  const abs = path.join(config.mediaDir, row.cover_path);
-  if (!fs.existsSync(abs)) return res.status(404).json({ error: '封面不存在' });
+  const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(req.params.id);
+  const abs = aivideo.jobFileAbs(row?.cover_path);
+  if (!abs) return res.status(404).json({ error: '封面不存在' });
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.sendFile(abs);
