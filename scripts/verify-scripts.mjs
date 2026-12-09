@@ -343,7 +343,12 @@ ok(seen.length === 1, '模型只被调用一次', String(seen.length));
 const pfScript = await call('/aivideo/prefill', { method: 'POST', uid, body: { scriptId: sid } });
 ok(pfScript.status === 200 && String(pfScript.data.prompt || '').includes('9:16'),
   '脚本库可一键预填到 AI 视频（用复刻提示词）', String(pfScript.data?.prompt || '').slice(0, 40));
-ok(!!pfScript.data.firstFrame?.name, '预填时自动从原素材抽出首帧');
+// 预填拆两步：/prefill 纯查库秒回，/prefill/media 才抽帧 + 准备参考视频，
+// 否则低配 NAS 上 ffmpeg 抽帧会让「点按钮」看起来毫无反应
+ok(pfScript.data.framePending === true && !pfScript.data.firstFrame,
+  '预填秒回、媒体改为异步准备（framePending）', JSON.stringify(pfScript.data.framePending));
+const pfMedia = await call('/aivideo/prefill/media', { method: 'POST', uid, body: { scriptId: sid } });
+ok(!!pfMedia.data.firstFrame?.name, '异步准备接口能抽出首帧', JSON.stringify(pfMedia.data?.firstFrame));
 ok(pfScript.data.source?.type === 'script' && pfScript.data.source.id === sid, '预填结果带脚本来源标记');
 ok(seen[0]?.images === 4, '模型收到 4 张图', String(seen[0]?.images));
 ok(seen[0]?.hasPrompt === true, '模型收到文字提示词');
@@ -850,10 +855,12 @@ ok(upBad.status === 400, '类型不符的上传被拒', String(upBad.status));
 // 素材库 → AI 视频：预填（首帧 + 可选参考视频）；vid 在前面的删除用例里已删，另取一条现存素材
 const someVid = (await call('/videos?space=library&limit=1', { uid })).data.items?.[0]?.id;
 const pfVideo = await call('/aivideo/prefill', { method: 'POST', uid, body: { videoId: someVid, includeVideo: true } });
-ok(pfVideo.status === 200 && !!pfVideo.data.firstFrame?.name && pfVideo.data.source?.type === 'video',
-  '素材库可一键预填（首帧）');
-ok(Array.isArray(pfVideo.data.refVideos) && pfVideo.data.refVideos.length === 1,
-  '可选把原素材带成参考视频', JSON.stringify(pfVideo.data.refVideos));
+ok(pfVideo.status === 200 && pfVideo.data.source?.type === 'video' && pfVideo.data.videoPending === true,
+  '素材库可一键预填（秒回，媒体异步）', JSON.stringify({ status: pfVideo.status, videoPending: pfVideo.data?.videoPending }));
+const pfMedia2 = await call('/aivideo/prefill/media', { method: 'POST', uid, body: { videoId: someVid, includeVideo: true } });
+ok(Array.isArray(pfMedia2.data.refVideos) && pfMedia2.data.refVideos.length === 1,
+  '可选把原素材带成参考视频', JSON.stringify(pfMedia2.data.refVideos));
+ok(!!pfMedia2.data.firstFrame?.name, '素材预填的异步首帧可取出');
 
 // 提交两条：验证单条队列（第二条排队）
 const aj1 = await call('/aivideo/jobs', {
@@ -1097,9 +1104,9 @@ ok(avApp.includes("prefillAiFrom({ scriptId") && avApp.includes("prefillAiFrom({
 ok(avApp.includes('savePathAbs') && avApp.includes('已存 NAS'), '成片展示 NAS 保存路径');
 ok(avApp.includes('来自脚本') && avApp.includes('来自素材'), '任务行标注来源（脚本 / 素材）');
 ok(avApp.includes('AIV_FORM.source = null'), '提交后清空来源，避免下次误标');
-// v1.21.1：素材上传未完成时禁止提交（否则请求里没有参考素材）
-ok(avApp.includes('aivPendingCount') && avApp.includes('素材上传中') && avApp.includes('还在上传'),
-  '上传中的素材会占位并阻止提前提交');
+// v1.21.1：素材未就绪时禁止提交（否则请求里没有参考素材）；v1.22.5 起统一叫「准备中」
+ok(avApp.includes('aivPendingCount') && avApp.includes('素材准备中') && avApp.includes('准备中'),
+  '准备中的素材会占位并阻止提前提交');
 // v1.22.0：成片不入素材库 + 历史成片入口
 const avLibSrc = fs.readFileSync(path.join(root, 'server', 'lib', 'aivideo.js'), 'utf8');
 ok(!avLibSrc.includes("space: 'library'") && !avLibSrc.includes('store.ingest'),

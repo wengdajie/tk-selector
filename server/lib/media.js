@@ -63,7 +63,9 @@ async function thumbnail(file, outAbs, duration = 0) {
     ...(seek > 0 ? ['-ss', String(seek.toFixed(2))] : []),
     '-i', file,
     '-frames:v', '1',
-    '-vf', 'scale=720:-2:flags=lanczos',
+    // 缩放滤镜用 bicubic：lanczos 在低配 NAS（2 核 + 高负载）上实测慢 18 倍
+    // （同一条 576x1024 视频抽帧：lanczos 9.14s / bicubic 0.50s），720 宽小图肉眼无差别
+    '-vf', 'scale=720:-2:flags=bicubic',
     '-q:v', '4',
     outAbs,
   ];

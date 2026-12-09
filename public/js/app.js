@@ -1131,7 +1131,7 @@ function aivFormBody(models, meta) {
       title: label, onclick: () => { if (!busy) pickFrame(which); },
     },
       busy
-        ? el('div', { class: 'aiv-frame-ph' }, el('i', { class: 'aiv-spin' }), el('span', {}, '上传中'))
+        ? el('div', { class: 'aiv-frame-ph' }, el('i', { class: 'aiv-spin' }), el('span', {}, curRef.preparing ? '准备中' : '上传中'))
         : (curRef
           ? el('img', { src: mediaUrl(curRef.url || curRef.link || ''), alt: '' })
           : el('div', { class: 'aiv-frame-ph' }, el('b', {}, '+'), el('span', {}, label))),
@@ -1156,7 +1156,7 @@ function aivFormBody(models, meta) {
         ? list.map((r, i) => (r && r.uploading)
             ? el('span', { class: 'aiv-ref loading' },
                 el('i', { class: 'aiv-spin' }),
-                el('b', {}, `${r.name || '素材'} 上传中…`),
+                el('b', {}, `${r.name || '素材'} ${r.preparing ? '准备中…' : '上传中…'}`),
               )
             : el('span', { class: 'aiv-ref' },
                 el('b', {}, r.name || r.link),
@@ -1246,7 +1246,7 @@ function aivFormBody(models, meta) {
     onclick: e => submitAiVideo(e.currentTarget),
   }, !configured
     ? '先在设置里填 API Key'
-    : (pending ? `素材上传中…（${pending}）` : '开始生成（排队）'));
+    : (pending ? `素材准备中…（${pending}）` : '开始生成（排队）'));
 
   return el('div', { class: 'aiv-form' },
     AIV_FORM.source
@@ -1518,17 +1518,23 @@ async function aivUpload(file, kind) {
   return j;
 }
 
+/**
+ * 脚本 / 素材 → AI 视频表单
+ * 分两步，避免「点了按钮十几秒没反应」：
+ *   1) /aivideo/prefill：只查库拿提示词 + 来源（毫秒级）→ 立刻跳转并放占位
+ *   2) /aivideo/prefill/media：后台抽首帧、裁剪或复制参考视频 → 就地替换占位
+ */
+let aivPrefilling = false;
 async function prefillAiFrom({ scriptId, videoId, includeVideo = false, label = '' }) {
+  if (aivPrefilling) return;
+  aivPrefilling = true;
   try {
-    const r = await api('/aivideo/prefill', {
-      method: 'POST', body: { scriptId, videoId, includeVideo },
-    });
+    const r = await api('/aivideo/prefill', { method: 'POST', body: { scriptId, videoId, includeVideo } });
     AIV_FORM.prompt = r.prompt || AIV_FORM.prompt;
-    if (r.firstFrame) {
-      AIV_FORM.firstFrame = r.firstFrame;
-      AIV_FORM.frameMode = 'frames';   // 预填的是首帧，回到首尾帧模式才会被发送
-    }
-    if (r.refVideos?.length) AIV_FORM.refVideos = r.refVideos.slice(0, 5);
+    // 先放占位，媒体准备好了再替换（否则用户会以为没引用上）
+    AIV_FORM.firstFrame = r.framePending ? { name: '原素材首帧', preparing: true, uploading: true } : null;
+    if (r.framePending) AIV_FORM.frameMode = 'frames';   // 预填的是首帧，回到首尾帧模式才会被发送
+    AIV_FORM.refVideos = r.videoPending ? [{ name: '原素材', preparing: true, uploading: true }] : [];
     AIV_FORM.source = {
       type: r.source?.type || (scriptId ? 'script' : 'video'),
       id: r.source?.id || scriptId || videoId,
@@ -1539,15 +1545,45 @@ async function prefillAiFrom({ scriptId, videoId, includeVideo = false, label = 
     closeDrawer();
     switchView('aivideo');
     await loadAiVideo();
-    toast('已把内容填进 AI 视频，确认参数后再提交', 'ok', 4200);
+
+    if (!r.framePending && !r.videoPending) {
+      toast('已把内容填进 AI 视频，确认参数后再提交', 'ok', 4200);
+      return;
+    }
+    toast('已跳到 AI 视频，正在准备首帧与参考视频…', 'ok', 3200);
+
+    try {
+      const m = await api('/aivideo/prefill/media', {
+        method: 'POST', body: { scriptId, videoId, includeVideo, model: AIV_FORM.model },
+      });
+      // 用户在等待期间手动换了素材就别覆盖
+      if (!AIV_FORM.firstFrame || AIV_FORM.firstFrame.preparing) AIV_FORM.firstFrame = m.firstFrame || null;
+      if (!AIV_FORM.refVideos.length || AIV_FORM.refVideos.every(x => x && x.preparing)) {
+        AIV_FORM.refVideos = m.refVideos || [];
+        const vm = S.aivideoMeta?.models?.[AIV_FORM.model]?.videosMax;
+        if (vm && AIV_FORM.refVideos.length > vm) AIV_FORM.refVideos = AIV_FORM.refVideos.slice(0, vm);
+      }
+      if (S.view === 'aivideo') renderAiVideoView();
+      const done = !!(m.firstFrame || AIV_FORM.refVideos.length);
+      toast(done ? '首帧 / 参考视频已就位，确认参数后提交' : '首帧没准备出来，可手动上传或用纯文案生成',
+        done ? 'ok' : 'err', 3800);
+      if (m.videoNote) setTimeout(() => toast(m.videoNote, 'err', 6500), 700);
+    } catch (e) {
+      AIV_FORM.firstFrame = null;
+      AIV_FORM.refVideos = [];
+      if (S.view === 'aivideo') renderAiVideoView();
+      toast(`首帧 / 参考视频准备失败：${e.message}`, 'err', 5500);
+    }
   } catch (e) {
     toast(e.message, 'err', 6000);
+  } finally {
+    aivPrefilling = false;
   }
 }
 
 async function submitAiVideo(btn) {
   const pending = aivPendingCount();
-  if (pending) return toast(`还有 ${pending} 个素材在上传，请等上传完成再提交`, 'err', 5000);
+  if (pending) return toast(`还有 ${pending} 个素材在准备中，等就位再提交`, 'err', 5000);
   if (!AIV_FORM.prompt.trim()) return toast('请填写提示词', 'err');
   btn.disabled = true;
   btn.textContent = '提交中…';
@@ -2547,7 +2583,8 @@ function scriptDetail(s, actions, stale = false) {
         )
       : null,
     el('div', { class: 'sacts' },
-      el('button', { class: 'btn btn-primary', onclick: () => prefillAiFrom({ scriptId: s.id, label: s.title }) }, '🎬 用这条脚本生成 AI 视频'),
+      // 脚本本来就是从这条素材拆出来的：连同原片一起当参考视频带过去（≤40MB 才带）
+      el('button', { class: 'btn btn-primary', onclick: () => prefillAiFrom({ scriptId: s.id, label: s.title, includeVideo: true }) }, '🎬 用这条脚本生成 AI 视频'),
       el('button', { class: 'btn btn-ghost', onclick: async () => {
         const ok = await copyText(scriptPlainText(s));
         toast(ok ? '已复制整份脚本' : '复制失败，请用 .txt 导出', ok ? 'ok' : 'err');
