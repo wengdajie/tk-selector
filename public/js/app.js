@@ -1315,6 +1315,10 @@ function aivQueueBody() {
         el('div', { class: 'aiv-job-top' },
           el('span', { class: 'pill ' + st.cls }, st.label),
           el('b', {}, `${j.modelLabel} · ${j.params?.resolution || ''} · ${j.params?.duration || ''}s`),
+          j.usage?.input_video_duration
+            ? el('span', { class: 'pill done', title: '服务商计费的输入视频时长，>0 说明参考视频已被读取' },
+                `输入视频 ${j.usage.input_video_duration}s`)
+            : null,
           j.params?.refImages?.length
             ? el('span', { class: 'pill', title: (j.params.refImages || []).map(x => x.name || x.path || x).join('、') },
                 `参考图 ×${j.params.refImages.length}`)

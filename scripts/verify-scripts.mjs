@@ -179,7 +179,7 @@ const aivMock = http.createServer((req, res) => {
       return reply(200, {
         id, status: 'succeeded',
         results: [{ url: `http://127.0.0.1:${aivMock.address().port}/out.mp4` }],
-        usage: { credits: 2000 },
+        usage: { credits: 2000, input_video_duration: 3, input_image_count: 0 },
       });
     }
     if (req.url.startsWith('/out.mp4')) {
@@ -888,6 +888,8 @@ for (let i = 0; i < 40; i++) {
 }
 ok(avJob?.status === 'succeeded', '任务生成成功', avJob?.status + ' ' + (avJob?.error || ''));
 ok(!!avJob?.videoId, '出片已入库（有 videoId 才能预览/去素材库）');
+ok(avJob?.usage?.input_video_duration === 3,
+  '服务商 usage 已落库（input_video_duration>0 可确认参考视频被读取）', JSON.stringify(avJob?.usage));
 ok(avJob?.sourceType === 'video' && avJob?.sourceId === someVid, '任务记录来源（来自素材库）');
 ok(String(avJob?.savePath || '').startsWith('exports/ai-video/'), '成片额外落一份到 NAS 可浏览目录', avJob?.savePath || '');
 ok(avJob?.savePath && fs.existsSync(path.join(tmp, 'data', avJob.savePath)), 'NAS 导出副本真实存在');

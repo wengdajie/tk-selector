@@ -68,7 +68,7 @@ const Q = {
   `),
   setRemote: db.prepare("UPDATE ai_video_jobs SET remote_id = ?, status = 'running', started_at = ?, progress = ? WHERE id = ?"),
   setProgress: db.prepare('UPDATE ai_video_jobs SET progress = ?, status = ? WHERE id = ?'),
-  setDone: db.prepare(`UPDATE ai_video_jobs SET status = 'succeeded', progress = 100, result_path = ?, cover_path = ?, save_path = ?, credits = ?, finished_at = ? WHERE id = ?`),
+  setDone: db.prepare(`UPDATE ai_video_jobs SET status = 'succeeded', progress = 100, result_path = ?, cover_path = ?, save_path = ?, credits = ?, usage = ?, finished_at = ? WHERE id = ?`),
   setFail: db.prepare('UPDATE ai_video_jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?'),
   setCanceled: db.prepare("UPDATE ai_video_jobs SET status = 'canceled', finished_at = ? WHERE id = ?"),
   queueCount: () => db.prepare("SELECT COUNT(*) c FROM ai_video_jobs WHERE status = 'queued'").get(),
@@ -89,6 +89,7 @@ const shape = row => ({
   videoId: resultVideoId(row),
   coverUrl: row.cover_path || null,
   credits: row.credits || null,
+  usage: row.usage ? safeJson(row.usage) : null,   // input_video_duration>0 说明服务商确实读了参考视频
   sourceType: row.source_type || null,
   sourceId: row.source_id || null,
   savePath: row.save_path || null,                       // 相对 dataDir（可浏览副本）
@@ -277,7 +278,10 @@ async function finish(job, result) {
     console.warn(`[aivideo] ${job.id} 导出副本失败（不影响入库）:`, e.message);
   }
 
-  Q.setDone.run(video.file_path, video.thumb_path || null, saveRel, result?.usage?.credits || null, Date.now(), job.id);
+  Q.setDone.run(video.file_path, video.thumb_path || null, saveRel,
+    result?.usage?.credits || null,
+    result?.usage ? JSON.stringify(result.usage) : null,
+    Date.now(), job.id);
   console.log(`[aivideo] ${job.id} 成片入库（${(size / 1024 / 1024).toFixed(1)}MB，video ${video.id}${duplicate ? '，去重命中' : ''}）`);
   return video;
 }

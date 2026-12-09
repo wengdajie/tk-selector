@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS ai_video_jobs (
   result_url   TEXT,                       -- 服务商地址（2 小时有效，仅做兜底）
   cover_path   TEXT,
   credits      INTEGER,
+  usage        TEXT,                       -- 服务商返回的 usage（含 input_video_duration / input_image_count）
   created_by   TEXT,
   source_type  TEXT,                       -- script | video | manual
   source_id    TEXT,                       -- 脚本 id / 素材 id
@@ -190,6 +191,7 @@ const migrations = [
   ['ai_video_jobs', 'source_type', 'ALTER TABLE ai_video_jobs ADD COLUMN source_type TEXT'],
   ['ai_video_jobs', 'source_id', 'ALTER TABLE ai_video_jobs ADD COLUMN source_id TEXT'],
   ['ai_video_jobs', 'save_path', 'ALTER TABLE ai_video_jobs ADD COLUMN save_path TEXT'],
+  ['ai_video_jobs', 'usage', 'ALTER TABLE ai_video_jobs ADD COLUMN usage TEXT'],
   // ---- v1.7：群通知（评论 @人员 → 群里真实艾特，需成员的外部账号标识）----
   ['users', 'notify_key', 'ALTER TABLE users ADD COLUMN notify_key TEXT'],
   // ---- v1.10.0：播放代理（HEVC 原片转 H.264 播放版）----
