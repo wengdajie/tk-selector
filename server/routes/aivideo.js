@@ -276,7 +276,8 @@ r.post('/aivideo/jobs/:id/cancel', requireUser, (req, res) => {
 r.get('/aivideo/jobs/:id/file', requireUser, (req, res) => {
   const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(req.params.id);
   if (!row?.result_path) return res.status(404).json({ error: '成片还没生成' });
-  const abs = aivideo.jobFileAbs(row.result_path);
+  // 新任务在 aivideo/out；旧任务的原片可能已被从素材库删除，回退到 NAS 副本
+  const abs = aivideo.jobFileAbs(row.result_path) || aivideo.jobFileAbs(row.save_path);
   if (!abs) return res.status(410).json({ error: '成片文件已被移动或删除' });
   res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('Accept-Ranges', 'bytes');
@@ -284,9 +285,26 @@ r.get('/aivideo/jobs/:id/file', requireUser, (req, res) => {
   res.sendFile(abs);
 });
 
-r.get('/aivideo/jobs/:id/cover', requireUser, (req, res) => {
+r.get('/aivideo/jobs/:id/cover', requireUser, async (req, res) => {
   const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(req.params.id);
-  const abs = aivideo.jobFileAbs(row?.cover_path);
+  if (!row) return res.status(404).json({ error: '任务不存在' });
+  let abs = aivideo.jobFileAbs(row.cover_path);
+  if (!abs) {
+    // 旧任务的封面随素材库一起被删了：用现存成片补抽一帧并缓存
+    const src = aivideo.jobFileAbs(row.result_path) || aivideo.jobFileAbs(row.save_path);
+    if (src) {
+      const outRel = `aivideo/out/${row.id}.jpg`;
+      const outAbs = path.join(config.dataDir, outRel);
+      try {
+        fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+        await media.thumbnail(src, outAbs, 0);
+      } catch (e) { console.warn('[aivideo] 补抽封面失败:', e.message); }
+      if (fs.existsSync(outAbs)) {
+        abs = outAbs;
+        db.prepare('UPDATE ai_video_jobs SET cover_path = ? WHERE id = ?').run(outRel, row.id);
+      }
+    }
+  }
   if (!abs) return res.status(404).json({ error: '封面不存在' });
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'private, max-age=86400');

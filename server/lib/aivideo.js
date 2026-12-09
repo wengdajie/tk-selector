@@ -96,8 +96,9 @@ const shape = row => ({
   savePathAbs: row.save_path
     ? path.join(settings.getAiVideo().nasDataPath || config.dataDir, row.save_path)
     : null,
-  mediaPathAbs: jobFileAbs(row.result_path),
-  hasFile: !!jobFileAbs(row.result_path),
+  // 旧任务的原片可能被从素材库删除，此时回退到 NAS 副本（save_path）
+  mediaPathAbs: jobFileAbs(row.result_path) || jobFileAbs(row.save_path),
+  hasFile: !!(jobFileAbs(row.result_path) || jobFileAbs(row.save_path)),
   createdBy: row.created_by,
   createdAt: row.created_at,
   startedAt: row.started_at,
