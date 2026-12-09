@@ -43,8 +43,12 @@ const MODELS = {
     label: 'Agnes 2.5',
     note: '全模态参考（图/视频/音频）· 最长 12s · 720p/1080p/2K',
     resolutions: ['720p', '1080p', '2k'],
+    minDuration: 4,
     maxDuration: 12,
     maxImages: 5,
+    // 文档：参考视频最多 1 段、单段 2-12s、<50MB（超了服务商直接拒，提交前先拦）
+    videosMax: 1,
+    videoMaxSec: 12,
     // 文档：firstFrame / lastFrame 与 images、audios 互斥（videos 不受限）
     supports: { firstFrame: true, lastFrame: true, audios: true, videos: true, framesExclusiveWithAudio: true, videosRequireFlag: true },
   },
@@ -106,6 +110,11 @@ const shape = row => ({
 });
 
 function safeJson(s) { try { return JSON.parse(s || '{}'); } catch { return {}; } }
+
+/** 只认真正的 true（'true' / 1 这类字符串数字也算），避免 "false" 被当成真值 */
+function isTrue(v) {
+  return v === true || v === 1 || v === 'true' || v === '1';
+}
 
 /** result_path 是 videos.file_path，用 file_path 反查视频 id（入库时 id 与 job id 不同） */
 function resultVideoId(row) {
@@ -170,12 +179,15 @@ function buildBody(job) {
   const last = p.lastFrame ? fileToDataUrl(p.lastFrame) : '';
   const images = (p.refImages || []).filter(Boolean).map(refSource).filter(Boolean);
   const audios = (p.refAudios || []).filter(Boolean).map(refSource).filter(Boolean);
-  // wan 文档：videos 项只认 url；agnes 文档：url + requireAudio（必填，字符串）
+  // wan 文档：videos 项只认 url；agnes 文档：url + requireAudio（boolean，默认 false）
+  // 坑：requireAudio 传字符串 "false" 会被网关判为类型错误 →
+  //     400 Parameter data type error, please check if the parameter data type is correct.
+  //     所以这里只在不满足默认值时才带 true，其余一律不传（等价的 false 也省掉字段）。
   const videos = (p.refVideos || []).filter(Boolean).map(x => {
     const url = refSource(x);
     if (!url) return null;
     const item = { url };
-    if (caps.videosRequireFlag) item.requireAudio = String((x && x.requireAudio) ?? 'false');
+    if (caps.videosRequireFlag && isTrue(x && x.requireAudio)) item.requireAudio = true;
     return item;
   }).filter(Boolean);
 

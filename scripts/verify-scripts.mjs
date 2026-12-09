@@ -955,8 +955,61 @@ ok(Array.isArray(refGen?.body.videos) && refGen.body.videos.length === 1,
   '请求体包含 1 段参考视频（不再被静默丢弃）', JSON.stringify((refGen?.body.videos || []).map(v => String(v.url).slice(0, 22))));
 ok(String(refGen?.body.videos?.[0]?.url || '').startsWith('data:video/mp4'),
   '参考视频以 base64 data URL 传给服务商');
-ok(refGen?.body.videos?.[0]?.requireAudio === 'false',
-  'agnes 的 videos 项带必填 requireAudio 字段');
+// 回归：requireAudio 必须是 JSON 布尔值。曾经传字符串 "false" →
+// 服务商 400「Parameter data type error, please check if the parameter data type is correct.」
+const reqAudio = refGen?.body.videos?.[0]?.requireAudio;
+ok(reqAudio === undefined || typeof reqAudio === 'boolean',
+  'agnes 的 videos.requireAudio 只能是布尔值（字符串会被网关判为类型错误）', JSON.stringify(reqAudio));
+
+// 显式要求「必须带音轨」时，字符串 "true" 要转成布尔 true 再发
+const refJob2 = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: {
+    model: 'agnes-video-2.5', prompt: '参考视频必须带音轨', resolution: '720p', duration: 4,
+    refVideos: [{ name: '参考片段.mp4', file: rvUp.name, url: rvUp.url, requireAudio: 'true' }],
+  },
+});
+ok(refJob2.status === 200, '带 requireAudio 的参考视频任务可提交', String(refJob2.status));
+let refGen2 = null;
+for (let i = 0; i < 40; i++) {
+  refGen2 = aivCalls.find(c => c.type === 'generate' && String(c.body.prompt || '').includes('必须带音轨'));
+  if (refGen2) break;
+  await sleep(1000);
+}
+ok(refGen2?.body.videos?.[0]?.requireAudio === true,
+  'requireAudio 传字符串 "true" 时转成布尔 true 出站', JSON.stringify(refGen2?.body.videos?.[0]?.requireAudio));
+
+// agnes 只收 1 段参考视频、单段 ≤12s：提交时就拦，别等服务商整单拒掉
+const manyVideos = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: {
+    model: 'agnes-video-2.5', prompt: '两段参考视频', resolution: '720p', duration: 4,
+    refVideos: [{ name: 'a.mp4', file: rvUp.name }, { name: 'b.mp4', file: rvUp.name }],
+  },
+});
+ok(manyVideos.status === 400 && String(manyVideos.data?.error || '').includes('1'),
+  'agnes 参考视频超过 1 段被拒', `${manyVideos.status} ${manyVideos.data?.error || ''}`);
+
+const midMp4 = path.join(tmp, 'mid-ref.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=12', '-t', '13',
+  '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', midMp4]);
+const midFd = new FormData();
+midFd.append('file', new Blob([fs.readFileSync(midMp4)], { type: 'video/mp4' }), 'mid.mp4');
+const midUpRes = await fetch(`${BASE}/api/aivideo/upload?kind=video`, {
+  method: 'POST', headers: { 'x-user-id': uid }, body: midFd,
+});
+const midUp = await midUpRes.json();
+ok(midUpRes.status === 200, '13s 参考视频可通过上传（全局上限 15s）', String(midUpRes.status));
+const midJob = await call('/aivideo/jobs', {
+  method: 'POST', uid,
+  body: {
+    model: 'agnes-video-2.5', prompt: '13 秒参考视频', resolution: '720p', duration: 4,
+    refVideos: [{ name: 'mid.mp4', file: midUp.name }],
+  },
+});
+ok(midJob.status === 400 && String(midJob.data?.error || '').includes('12'),
+  'agnes 提交时拦下超过 12s 的参考视频', `${midJob.status} ${midJob.data?.error || ''}`);
 
 const badRef = await call('/aivideo/jobs', {
   method: 'POST', uid,

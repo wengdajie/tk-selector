@@ -192,13 +192,15 @@ function normRefs(v, kind, capOverride) {
       : (item.path || item.file || item.url || item.name || '');
     if (!raw) { bad.push('(空)'); continue; }
     const s = String(raw);
+    // 参考视频的「必须带音轨」标记要原样带到出站请求体（buildBody 会转成布尔值）
+    const flag = typeof item === 'object' && item && item.requireAudio ? { requireAudio: item.requireAudio } : {};
     if (/^https?:\/\//i.test(s)) {
-      out.push({ url: s, name: String((typeof item === 'object' && item.name) || s).slice(0, 120) });
+      out.push({ url: s, name: String((typeof item === 'object' && item.name) || s).slice(0, 120), ...flag });
       continue;
     }
     const name = path.basename(s.split('?')[0]);
     if (!fs.existsSync(path.join(refsDir, name))) { bad.push(s.slice(0, 60)); continue; }
-    out.push({ path: name, name: String((typeof item === 'object' && item.name) || name).slice(0, 120) });
+    out.push({ path: name, name: String((typeof item === 'object' && item.name) || name).slice(0, 120), ...flag });
   }
   // 以前这里会把解析不到的素材静默丢掉，导致「参考视频没生效」却毫无提示；现在直接报错
   if (bad.length) {
@@ -214,7 +216,8 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
   if (!meta) return res.status(400).json({ error: '不支持的模型' });
 
   const res_ = meta.resolutions.includes(String(b.resolution)) ? String(b.resolution) : meta.resolutions[1];
-  let duration = Math.max(2, Math.min(meta.maxDuration, Number(b.duration) || 5));
+  const minDur = Number(meta.minDuration) || 2;
+  let duration = Math.max(minDur, Math.min(meta.maxDuration, Number(b.duration) || 5));
   if (model === 'minimax-h3' && res_ === '1080p') duration = Math.min(10, duration);
 
   const firstFrame = b.firstFrame ? path.basename(String(b.firstFrame)) : null;
@@ -235,6 +238,30 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
     return res.status(400).json({ error: `${meta.label} 使用首尾帧时，首帧和尾帧必须同时上传` });
   }
 
+  // 参考视频：各模型上限不同（agnes 只收 1 段、单段 ≤12s）。提前拦下，
+  // 避免提交成功后再被服务商拒（用户白等一轮，还可能计费）。
+  let refVideos = [];
+  if (meta.supports.videos) {
+    const rawVideos = Array.isArray(b.refVideos) ? b.refVideos.filter(Boolean) : [];
+    if (meta.videosMax && rawVideos.length > meta.videosMax) {
+      return res.status(400).json({ error: `${meta.label} 的参考视频最多 ${meta.videosMax} 段，请删掉多余的再提交` });
+    }
+    try {
+      refVideos = normRefs(rawVideos, 'video', meta.videosMax);
+    } catch (e) {
+      return res.status(e.status || 400).json({ error: e.message });
+    }
+    if (meta.videoMaxSec) {
+      for (const v of refVideos) {
+        if (!v.path) continue;
+        const dur = Number((await media.probe(path.join(refsDir, v.path)))?.duration) || 0;
+        if (dur > meta.videoMaxSec + 0.5) {
+          return res.status(400).json({ error: `${meta.label} 的参考视频需 ≤${meta.videoMaxSec}s（当前 ${dur.toFixed(1)}s），请先裁剪再上传` });
+        }
+      }
+    }
+  }
+
   try {
     const job = aivideo.enqueue({
       model,
@@ -250,7 +277,7 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
         firstFrame,
         lastFrame,
         refImages,
-        refVideos: meta.supports.videos ? normRefs(b.refVideos, 'video') : [],
+        refVideos,
         refAudios: meta.supports.audios ? normRefs(b.refAudios, 'audio') : [],
       },
     });

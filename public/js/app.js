@@ -1109,7 +1109,11 @@ function aivFormBody(models, meta) {
         AIV_FORM.model = key;
         const m = models[key];
         if (!m.resolutions.includes(AIV_FORM.resolution)) AIV_FORM.resolution = m.resolutions[1] || m.resolutions[0];
-        AIV_FORM.duration = Math.min(AIV_FORM.duration, m.maxDuration);
+        AIV_FORM.duration = Math.max(m.minDuration || 2, Math.min(AIV_FORM.duration, m.maxDuration));
+        if (m.videosMax && AIV_FORM.refVideos.length > m.videosMax) {
+          AIV_FORM.refVideos = AIV_FORM.refVideos.slice(0, m.videosMax);
+          toast(`${m.label} 只支持 ${m.videosMax} 段参考视频，已保留第 1 段`, 'err', 5000);
+        }
         renderAiVideoView();
       },
     },
@@ -1145,7 +1149,7 @@ function aivFormBody(models, meta) {
     const listEl = el('div', {
       class: 'aiv-refs' + (disabled ? ' off' : ''),
       title: kind === 'refVideos'
-        ? '仅支持 mp4、单段 ≤25MB、总时长 ≤15s；服务商按输入视频秒数额外计费'
+        ? `仅支持 mp4、单段 ≤25MB、单个视频 ≤${cur.videoMaxSec || 15}s；服务商按输入视频秒数额外计费`
         : '最多 3 段、总时长 ≤15s',
     },
       ...(list.length
@@ -1161,7 +1165,7 @@ function aivFormBody(models, meta) {
         : [el('span', { class: 'aiv-ref-empty' }, disabled
             ? '首尾帧模式下不发送音频'
             : (kind === 'refVideos'
-              ? (canVideos ? '可选，最多 5 段' : `${cur.label} 不支持参考视频`)
+              ? (canVideos ? `可选，最多 ${cur.videosMax || 5} 段` : `${cur.label} 不支持参考视频`)
               : '可选，最多 3 段'))]),
     );
     const urlInput = el('input', { class: 'aiv-url', placeholder: '粘贴公网 URL 后回车' });
@@ -1225,7 +1229,7 @@ function aivFormBody(models, meta) {
   const resSel = el('select', { onchange: e => { AIV_FORM.resolution = e.target.value; } },
     ...(cur.resolutions || ['720p']).map(v => el('option', { value: v, selected: AIV_FORM.resolution === v }, v)));
   const durSel = el('select', { onchange: e => { AIV_FORM.duration = Number(e.target.value); } },
-    ...Array.from({ length: Math.max(1, cur.maxDuration - 1) }, (_, i) => i + 2)
+    ...Array.from({ length: Math.max(1, cur.maxDuration - (cur.minDuration || 2) + 1) }, (_, i) => i + (cur.minDuration || 2))
       .map(v => el('option', { value: v, selected: Number(AIV_FORM.duration) === v }, `${v}s`)));
 
   const prompt = el('textarea', {
@@ -1302,7 +1306,7 @@ function aivFormBody(models, meta) {
             ),
         frameMode === 'images' ? imgUrlWrap : null,
       ),
-      refBlock('refVideos', '参考视频', 5),
+      refBlock('refVideos', '参考视频', cur.videosMax || 5),
       refBlock('refAudios', '参考音频', 3, {
         disabled: frameMode === 'frames',
         reason: '首尾帧与参考音频互斥：切到「参考图」模式即可添加音频',
@@ -1443,7 +1447,10 @@ async function pickFrame(which) {
 }
 
 async function pickRef(kind) {
-  const cap = kind === 'refVideos' ? 5 : 3;
+  // 参考视频上限按模型能力走（agnes 只收 1 段，传多了服务商会整单拒掉）
+  const cap = kind === 'refVideos'
+    ? (S.aivideoMeta?.models?.[AIV_FORM.model]?.videosMax || 5)
+    : 3;
   if (AIV_FORM[kind].length >= cap) return toast(`最多 ${cap} 个`, 'err');
   const input = document.createElement('input');
   input.type = 'file';
