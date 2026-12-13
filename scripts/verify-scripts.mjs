@@ -1847,6 +1847,17 @@ if (doneJob) {
   const trendHasAi = (dash.data.trend || []).every(t => 'aiDownloads' in t);
   ok(trendHasAi && (dash.data.kpi.downloads.ai.total >= 0), '趋势数据包含 AI 成片下载');
 
+  // v1.23.2：运营下载明细（按人算，核成本用）
+  ok(Array.isArray(dash.data.downloadStats), 'dashboard 返回运营下载明细',
+    String((dash.data.downloadStats || []).length));
+  const meDl = (dash.data.downloadStats || []).find(x => x.id === uid);
+  ok(!!meDl && meDl.ai >= 1, '我这一行的 AI 成片下载数已计入', JSON.stringify(meDl));
+  ok(!!meDl && meDl.total === meDl.video + meDl.ai, '总下载 = 素材 + AI', JSON.stringify(meDl));
+  ok(!!meDl && meDl.distinctRefs >= 1, '统计到不同视频数（去重）', String(meDl?.distinctRefs));
+  ok((dash.data.downloadStats || []).every(x => 'name' in x && 'role' in x), '明细带成员名与角色');
+  ok(typeof dash.data.range.downloadRefs === 'number' && dash.data.range.downloadRefs >= 1,
+    '区间内统计到「不同视频」去重数（成本按条算）', String(dash.data.range.downloadRefs));
+
   const delJob = await call(`/aivideo/jobs/${doneJob.id}`, { method: 'DELETE', uid });
   ok(delJob.status === 200, '删除历史成片', JSON.stringify(delJob.data));
   const afterList = await call('/aivideo/jobs?limit=50', { uid });

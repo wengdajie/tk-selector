@@ -165,6 +165,11 @@ CREATE TABLE IF NOT EXISTS ai_downloads (
 CREATE INDEX IF NOT EXISTS idx_ai_downloads_job ON ai_downloads(job_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_downloads_user ON ai_downloads(user_id, created_at DESC);
 
+-- v1.23.2：仪表盘筛选要按时间/拍摄人聚合，补几条覆盖索引（幂等）
+CREATE INDEX IF NOT EXISTS idx_downloads_time ON downloads(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_downloads_time ON ai_downloads(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_videos_uploader ON videos(uploader_id, created_at DESC);
+
 `);
 
 // ---------- 轻量迁移 ----------

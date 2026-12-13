@@ -45,7 +45,7 @@ export function starIcon(size = 12, on = false) {
 export function thumb(v, cls = '') {
   return el('div', { class: 'card-thumb ' + cls },
     v.thumb_path
-      ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy' })
+      ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' })
       : el('div', { class: 'ph' }, '▷'),
     el('div', { class: 'thumb-time' }, fmtDuration(v.duration)),
     el('div', { class: 'thumb-play' }, el('i', {}, '▶')),
@@ -116,7 +116,7 @@ export function videoCard(v, { selected = false, onToggle, onOpen, onRate }) {
   card.append(
     el('div', { class: 'card-thumb' },
       v.thumb_path
-        ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy' })
+        ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' })
         : el('div', { class: 'ph' }, '▷'),
       el('div', { class: 'thumb-time' }, fmtDuration(v.duration)),
       el('div', { class: 'thumb-play' }, el('i', {}, '▶')),
@@ -164,7 +164,7 @@ export function videoRow(v, { selected = false, onToggle, onOpen }) {
     }),
     el('div', { class: 'list-thumb' },
       v.thumb_path
-        ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy' })
+        ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' })
         : el('div', { class: 'ph' }, '▷'),
     ),
     el('div', { style: { minWidth: 0 } },
@@ -239,7 +239,7 @@ export function downloadBatch(batch, { onOpenVideo }) {
         onclick: () => onOpenVideo?.(d.video_id),
       },
         el('div', { class: 'th' },
-          d.thumb_path ? el('img', { src: mediaUrl(`/api/videos/${d.video_id}/thumb`), alt: '', loading: 'lazy' }) : null),
+          d.thumb_path ? el('img', { src: mediaUrl(`/api/videos/${d.video_id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' }) : null),
         el('p', {}, d.video_title || '—'),
       )),
     ),

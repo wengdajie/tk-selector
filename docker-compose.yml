@@ -1,7 +1,7 @@
 services:
   tk-selector:
     build: .
-    image: tk-selector:1.23.1
+    image: tk-selector:1.23.4
     container_name: tk-selector
     restart: unless-stopped
     ports:

@@ -94,6 +94,13 @@ r.get('/dashboard', requireUser, (req, res) => {
     WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}
   `, since, ...upArgs);
   const rangeStorage = Number(val(`SELECT COALESCE(SUM(size),0) v FROM videos WHERE created_at >= ?${upSql}`, since, ...upArgs));
+  // 区间内被下载过的「不同视频」总数（全局去重，成本核算按条算时用这个）
+  const rangeDlRefs = one(`
+    SELECT COUNT(DISTINCT ref) c FROM (
+      SELECT video_id AS ref FROM downloads WHERE created_at >= ?
+      UNION ALL
+      SELECT job_id AS ref FROM ai_downloads WHERE created_at >= ?
+    )`, since, since);
 
   const ratedCount = one('SELECT COUNT(*) c FROM videos WHERE rating > 0');
   const avgRating = Number(val('SELECT ROUND(AVG(rating),2) v FROM videos WHERE rating > 0'));
@@ -212,7 +219,41 @@ r.get('/dashboard', requireUser, (req, res) => {
     downloaded: dlMap.get(x.id)?.downloaded || 0,
   }));
 
-  const aiJobsRange = one("SELECT COUNT(*) c FROM ai_video_jobs WHERE status = 'succeeded' AND created_at >= ?", since);
+  const aiJobsRange = one("SELECT COUNT(*) c FROM ai_video_jobs WHERE status='succeeded' AND created_at >= ?", since);
+
+  // ---------- 运营下载明细（区间内按人算，素材 / AI 分开，用来核成本）----------
+  // downloads 与 ai_downloads 是两张表，UNION ALL 后一次聚合；COUNT(DISTINCT ref) 给「下了多少条不同的片子」
+  const dlAgg = db.prepare(`
+    SELECT uid,
+           SUM(CASE WHEN is_ai = 1 THEN 1 ELSE 0 END) AS ai,
+           SUM(CASE WHEN is_ai = 0 THEN 1 ELSE 0 END) AS video,
+           COUNT(*) AS total,
+           COUNT(DISTINCT ref) AS distinctRefs,
+           MAX(at) AS lastAt
+    FROM (
+      SELECT user_id AS uid, 0 AS is_ai, video_id AS ref, created_at AS at
+        FROM downloads WHERE created_at >= @since
+      UNION ALL
+      SELECT user_id AS uid, 1 AS is_ai, job_id AS ref, created_at AS at
+        FROM ai_downloads WHERE created_at >= @since
+    )
+    GROUP BY uid
+  `).all({ since });
+  const dlAggMap = new Map(dlAgg.map(x => [x.uid, x]));
+  const allUsers = db.prepare('SELECT id, name, color, role FROM users WHERE active = 1 ORDER BY created_at').all();
+  const downloadStats = allUsers
+    .map(u => {
+      const a = dlAggMap.get(u.id) || {};
+      return {
+        ...u,
+        total: a.total || 0,
+        video: a.video || 0,
+        ai: a.ai || 0,
+        distinctRefs: a.distinctRefs || 0,
+        lastAt: a.lastAt || null,
+      };
+    })
+    .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
 
   // ---------- 动态流 ----------
   const recentComments = db.prepare(`
@@ -294,9 +335,11 @@ r.get('/dashboard', requireUser, (req, res) => {
       downloadVideo: rangeDlVideo,
       downloadVideoFiles: rangeDlVideos,
       downloadAi: aiDownloadsRange,
+      downloadRefs: rangeDlRefs,
       aiJobs: aiJobsRange,
     },
     uploaderStats,
+    downloadStats,
   });
 });
 

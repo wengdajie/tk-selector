@@ -69,6 +69,8 @@ const S = {
   total: 0,
   offset: 0,
   loading: false,
+  renderedView: '',   // 上次真正渲染完的视图（用于判断「同视图筛选」还是「切视图」）
+  cardCache: null,    // id → DOM 节点，筛选时复用，避免整块重建
   stats: null,
   dash: null,
   dashDays: 14,        // 仪表盘时间范围
@@ -662,6 +664,7 @@ function renderStageBar() {
 }
 
 /* ========================= 数据加载 ========================= */
+let videosReqSeq = 0;   // 列表请求序号：只认最新一次响应
 async function reload() {
   if (S.view === 'dashboard') await loadDashboard();
   else if (S.view === 'daily' || S.view === 'library') await loadVideos();
@@ -674,20 +677,30 @@ async function reload() {
 }
 
 /* ========================= 仪表盘 ========================= */
+let dashReqSeq = 0;
 async function loadDashboard() {
-  $('#view').replaceChildren(skeleton(6));
+  const view = $('#view');
+  const same = S.renderedView === 'dashboard' && S.dash;
+  if (same) view.classList.add('is-refreshing');
+  else view.replaceChildren(skeleton(6));
+
   const p = new URLSearchParams({ days: String(S.dashDays || 14) });
   if (S.dashUploader) p.set('uploaderId', S.dashUploader);
+  const seq = ++dashReqSeq;
   try {
     const [d, pipe] = await Promise.all([
       api('/dashboard?' + p),
       api('/pipeline').catch(() => null),
     ]);
+    if (seq !== dashReqSeq) return;
     S.dash = d;
     if (pipe) S.pipeline = pipe;
     if (S.view === 'dashboard') renderDashboard(d);
   } catch (e) {
-    $('#view').replaceChildren(emptyState({ icon: '!', title: '仪表盘加载失败', message: e.message }));
+    if (seq !== dashReqSeq) return;
+    view.replaceChildren(emptyState({ icon: '!', title: '仪表盘加载失败', message: e.message }));
+  } finally {
+    if (seq === dashReqSeq) view.classList.remove('is-refreshing');
   }
 }
 
@@ -930,7 +943,11 @@ function renderDashboard(d) {
           avatarMini(t.name, t.color),
           el('b', {}, t.name),
           el('em', {}, roleLabel(t.role)),
-          el('span', { class: 'team-act' }, `${act} 次动作${t.done ? ` · 完成 ${t.done}` : ''}`),
+          el('span', { class: 'team-act' },
+            `下载 ${t.downloads + (t.ai_downloads || 0)} 次`,
+            (t.ai_downloads || 0) > 0 ? `（素材 ${t.downloads} · AI ${t.ai_downloads}）` : '',
+            ` · 上传 ${t.uploads} · 评论 ${t.comments}${t.done ? ` · 完成 ${t.done}` : ''}`,
+          ),
         ),
         el('div', { class: 'team-bar' }, el('i', { style: { width: Math.max(3, Math.round(act / maxAct * 100)) + '%' } })),
       );
@@ -1069,6 +1086,77 @@ function renderDashboard(d) {
       panel('拍摄上传', '按人看上传 / 被下载 / 占用', upTable),
       panel('下载构成', '素材下载 vs AI 成片下载', mixBody))));
 
+  // ---- 运营下载明细（区间内按人算，核成本用）----
+  const dlStats = (d.downloadStats || []).slice();
+  const dlRows = dlStats.filter(x => x.total > 0);
+  const dlGrand = dlStats.reduce((a, x) => a + x.total, 0);
+  const dlGrandV = dlStats.reduce((a, x) => a + x.video, 0);
+  const dlGrandA = dlStats.reduce((a, x) => a + x.ai, 0);
+
+  // 单条成本单价（本地记住），成本 = 不同视频条数 × 单价
+  const UNIT_KEY = 'tk.cost.unit';
+  const readUnit = () => Math.max(0, Number(localStorage.getItem(UNIT_KEY)) || 0);
+  const fmtMoney = (n, u) => (u ? `¥${(n * u).toFixed(2).replace(/\.00$/, '')}` : '—');
+
+  const downt = el('div', { class: 'upt downt' });
+  const dlSumRow = el('div', { class: 'dl-sum' });
+  const paintDl = () => {
+    const u = readUnit();
+    downt.replaceChildren(
+      el('div', { class: 'upt-row downt-row head' },
+        el('span', {}, '成员'),
+        el('span', {}, '总下载'),
+        el('span', {}, '素材'),
+        el('span', {}, 'AI 成片'),
+        el('span', {}, '不同视频'),
+        el('span', {}, '估算成本'),
+      ),
+      ...dlRows.map(x => el('div', { class: 'upt-row downt-row' },
+        el('div', { class: 'upt-name' },
+          avatarMini(x.name, x.color),
+          el('b', {}, x.name),
+          el('em', { class: 'role-tag' }, roleLabel(x.role)),
+        ),
+        el('span', { class: 'num-strong' }, String(x.total)),
+        el('span', {}, String(x.video)),
+        el('span', {}, String(x.ai)),
+        el('span', {}, String(x.distinctRefs)),
+        el('span', { class: u ? 'num-strong cost' : 'dim' }, fmtMoney(x.distinctRefs, u)),
+      )),
+    );
+    const totalRefs = d.range?.downloadRefs || 0;
+    dlSumRow.replaceChildren(...[
+      el('span', {}, el('b', {}, String(dlGrand)), ' 次下载'),
+      el('span', {}, `素材 ${dlGrandV} · AI ${dlGrandA}`),
+      el('span', {}, `涉及 ${totalRefs} 条不同视频（全团队）`),
+      u ? el('span', { class: 'cost-total' }, `合计成本 ${fmtMoney(totalRefs, u)}`) : null,
+    ].filter(Boolean));
+  };
+
+  const unitInp = el('input', {
+    type: 'number', min: '0', step: '0.5', inputmode: 'decimal',
+    class: 'cost-inp', placeholder: '如 20',
+    title: '按「不同视频条数」乘单价，用来核运营成本（只存在本机浏览器）',
+    value: readUnit() ? String(readUnit()) : '',
+    oninput: e => {
+      localStorage.setItem(UNIT_KEY, String(Math.max(0, Number(e.target.value) || 0)));
+      paintDl();
+    },
+  });
+  const unitWrap = el('label', { class: 'cost-bar' },
+    el('span', {}, '单条成本 ¥'), unitInp,
+    el('span', { class: 'cost-hint' }, '按「不同视频」条数计算'),
+  );
+
+  if (dlRows.length) paintDl();
+
+  root.append(dashSection('运营下载明细', `${d.days} 天 · 按人算下载次数，可直接乘单价核成本`,
+    panel('谁下了多少', '「不同视频」= 去重条数，成本按它算',
+      dlRows.length
+        ? el('div', { class: 'dl-panel' }, unitWrap, dlSumRow, downt)
+        : el('div', {}, unitWrap, dlSumRow,
+            emptyState({ icon: '↓', title: '这段时间还没有下载', message: '换个时间范围看看，或者等运营下载几条素材' })))));
+
   root.append(dashSection('内容与流水线', '入库趋势、评分分布、筛选推进', 
     el('div', { class: 'dash-cols' }, trendPanel, distPanel),
     el('div', { class: 'dash-cols' }, pipelinePanel(), dimsPanel())));
@@ -1080,6 +1168,7 @@ function renderDashboard(d) {
   root.append(dashSection('我的贡献', '登录至今的累计数据，只对你自己可见', el('section', { class: 'panel-card' }, mineBody)));
 
   view.append(root);
+  S.renderedView = 'dashboard';
 }
 
 
@@ -1796,9 +1885,20 @@ async function downloadAiJob(job, btn) {
 
 async function loadVideos(append = false) {
   S.loading = true;
-  if (!append) $('#view').replaceChildren(skeleton(8));
+  const view = $('#view');
+  // 同视图内换筛选不要闪白：保留现有列表，只降低不透明度；切视图或首屏才出骨架
+  const sameView = S.renderedView === S.view && !!view.querySelector('.grid, .list');
+  if (append) {
+    /* 追加：不动现有内容 */
+  } else if (sameView) {
+    view.classList.add('is-refreshing');
+  } else {
+    view.replaceChildren(skeleton(8));
+    S.cardCache = null;
+  }
 
   const p = new URLSearchParams({ space: S.space, limit: '60', offset: String(S.offset), sort: S.sort });
+  const seq = ++videosReqSeq;
   if (S.from || S.to) {
     if (S.from) p.set('from', S.from);
     if (S.to) p.set('to', S.to);
@@ -1818,6 +1918,7 @@ async function loadVideos(append = false) {
 
   try {
     const data = await api('/videos?' + p);
+    if (seq !== videosReqSeq) return;   // 连续切筛选时丢弃过期响应，避免旧结果盖新结果
     S.items = append ? [...S.items, ...data.items] : data.items;
     S.dates = data.dates;
     S.tags = data.tags;
@@ -1826,9 +1927,13 @@ async function loadVideos(append = false) {
     renderToolbar();
     renderList();
   } catch (e) {
+    if (seq !== videosReqSeq) return;
     $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
   } finally {
-    S.loading = false;
+    if (seq === videosReqSeq) {
+      S.loading = false;
+      view.classList.remove('is-refreshing');
+    }
   }
 }
 
@@ -2910,12 +3015,19 @@ async function refreshStats() {
 }
 
 /* ========================= 渲染：视频 ========================= */
+/** 卡片内容指纹：变了才重建 DOM，否则复用节点（避免筛选时 60 张图重新解码） */
+const cardSig = v => `${v.rating || 0}|${v.status || ''}|${v.tags || ''}|${v.download_count || 0}|${v.thumb_path || ''}`;
+
 function renderList() {
   const view = $('#view');
-  view.innerHTML = '';
+  const layoutClass = S.layout === 'grid' ? 'grid' : 'list';
+
+  // 换视图就丢缓存，免得复用另一个列表的节点
+  if (S.renderedView !== S.view && S.cardCache) { S.cardCache.clear(); S.cardCache = null; }
 
   if (!S.items.length) {
-    view.append(emptyState({
+    S.cardCache = null;
+    view.replaceChildren(emptyState({
       icon: S.view === 'library' ? '◇' : '▦',
       title: S.q ? '没有匹配的素材' : (S.view === 'library' ? '素材库还是空的' : '这一天还没有素材'),
       message: S.q
@@ -2923,21 +3035,42 @@ function renderList() {
         : (S.view === 'library' ? '把好用的通用素材传进素材库，团队随时取用' : '拍摄投递到 NAS 目录后会自动出现，也可以直接上传'),
       action: el('button', { class: 'btn btn-primary', onclick: openUploader }, '↑ 上传视频'),
     }));
+    S.renderedView = S.view;
     return;
   }
 
-  const wrap = S.layout === 'grid' ? el('div', { class: 'grid' }) : el('div', { class: 'list' });
+  let wrap = view.querySelector('.grid, .list');
+  if (!wrap || !wrap.classList.contains(layoutClass) || view.children.length > 1) {
+    S.cardCache = null;
+    wrap = el('div', { class: layoutClass });
+    view.replaceChildren(wrap);
+  }
+
+  const cache = S.cardCache || new Map();
+  const next = new Map();
+  const frag = document.createDocumentFragment();
+  const props = v => ({
+    selected: S.selected.has(v.id),
+    onToggle: () => toggleSelect(v.id),
+    onOpen: () => { isMobileLike() ? openFeed(S.items, v.id) : openVideo(v.id); },
+    onRate: (video, rating) => rateVideo(video, rating),
+  });
 
   for (const v of S.items) {
-    const props = {
-      selected: S.selected.has(v.id),
-      onToggle: () => toggleSelect(v.id),
-      onOpen: () => { isMobileLike() ? openFeed(S.items, v.id) : openVideo(v.id); },
-      onRate: (video, rating) => rateVideo(video, rating),
-    };
-    wrap.append(S.layout === 'grid' ? videoCard(v, props) : videoRow(v, props));
+    const sig = cardSig(v);
+    let node = cache.get(v.id);
+    if (!node || node.dataset.sig !== sig) {
+      node = S.layout === 'grid' ? videoCard(v, props(v)) : videoRow(v, props(v));
+      node.dataset.sig = sig;
+    }
+    node.classList.toggle('sel', S.selected.has(v.id));
+    node.querySelector('.cb')?.classList.toggle('on', S.selected.has(v.id));
+    next.set(v.id, node);
+    frag.append(node);
   }
-  view.append(wrap);
+  wrap.replaceChildren(frag);
+  S.cardCache = next;
+  S.renderedView = S.view;
 
   if (S.items.length < S.total) {
     view.append(el('div', { style: { display: 'flex', justifyContent: 'center', marginTop: '20px' } },
@@ -4131,7 +4264,7 @@ function openRequestModal() {
 
   const imgWrap = el('div', { class: 'rq-imgs' });
   const paintImgs = () => {
-    imgWrap.replaceChildren(
+    imgWrap.replaceChildren(...[
       ...imgs.map((im, i) => el('span', { class: 'rq-img' },
         el('img', { src: mediaUrl(im.url), alt: '', loading: 'lazy' }),
         el('button', {
@@ -4145,7 +4278,7 @@ function openRequestModal() {
             onclick: pickImgs,
           }, '＋')
         : null,
-    );
+    ].filter(Boolean));
   };
   const pickImgs = () => {
     const input = document.createElement('input');

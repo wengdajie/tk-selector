@@ -2649,3 +2649,37 @@ select { appearance: none; cursor: pointer; }
 /* 历史成片删除按钮 */
 .aiv-mini.danger { color: var(--danger, #FF5B5B); }
 .aiv-mini.danger:hover { border-color: var(--danger, #FF5B5B); }
+
+/* ===== v1.23.2：筛选刷新不再闪白 + 运营下载明细 ===== */
+.view.is-refreshing { opacity: .55; pointer-events: none; transition: opacity .12s ease; }
+
+.upt.downt .downt-row {
+  grid-template-columns: minmax(140px, 1.8fr) 64px 56px 64px 76px 82px;
+}
+.role-tag {
+  font-style: normal; font-size: 9.5px; color: var(--tx3);
+  padding: 1px 5px; border-radius: 4px; background: var(--panel-3); white-space: nowrap;
+}
+.num-strong { font-weight: 700; color: var(--tx1); }
+.upt-row > span.dim { color: var(--tx3); font-size: 10.5px; }
+.dl-sum { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--tx2); margin-bottom: 12px; }
+.dl-sum span { padding: 4px 9px; border-radius: 99px; background: var(--panel-3); }
+.dl-sum b { color: var(--brand); font-size: 12.5px; }
+
+@media (max-width: 720px) {
+  .upt.downt .downt-row { grid-template-columns: minmax(96px, 1.4fr) 48px 46px 52px 56px 62px; font-size: 10.5px; gap: 5px; }
+  .upt-row.head { font-size: 9.5px; }
+}
+
+/* 运营下载：成本估算 */
+.dl-panel { display: grid; gap: 10px; }
+.cost-bar { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--tx2); }
+.cost-inp {
+  width: 84px; height: 28px; padding: 0 8px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--panel-3); color: var(--tx1);
+  font: inherit; font-size: 11.5px;
+}
+.cost-inp:focus { outline: none; border-color: var(--brand); }
+.cost-hint { font-size: 10px; color: var(--tx3); }
+.dl-sum span.cost-total { background: var(--brand-soft); color: var(--brand); font-weight: 650; }
+.upt-row > span.cost { color: var(--ok); }
