@@ -41,6 +41,11 @@ r.get('/dashboard', requireUser, (req, res) => {
   const month = startOfDay(29);
   const since = startOfDay(days - 1);
 
+  // 拍摄人员筛选：只影响「区间上传 / 该人素材下载 / 上传明细」，不影响团队与 AI 成片
+  const uploaderId = String(req.query.uploaderId || '').trim() || null;
+  const upSql = uploaderId ? ' AND uploader_id = ?' : '';
+  const upArgs = uploaderId ? [uploaderId] : [];
+
   // ---------- KPI ----------
   const videosTotal = one('SELECT COUNT(*) c FROM videos');
   const videosDaily = one("SELECT COUNT(*) c FROM videos WHERE space='daily'");
@@ -68,6 +73,27 @@ r.get('/dashboard', requireUser, (req, res) => {
   const downloadsWeek = one('SELECT COUNT(*) c FROM downloads WHERE created_at >= ?', week);
   const downloadsPrevWeek = one('SELECT COUNT(*) c FROM downloads WHERE created_at >= ? AND created_at < ?', prevWeek, week);
   const downloadedVideos = one('SELECT COUNT(DISTINCT video_id) c FROM downloads');
+
+  // AI 成片下载（单独记账，避免和素材下载混在一起）
+  const aiDownloadsTotal = one('SELECT COUNT(*) c FROM ai_downloads');
+  const aiDownloadsToday = one('SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?', sot);
+  const aiDownloadsWeek = one('SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?', week);
+  const aiDownloadsRange = one('SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?', since);
+
+  // ---- 区间内（受 days 与拍摄人员筛选影响）----
+  const rangeUploads = one(`SELECT COUNT(*) c FROM videos WHERE created_at >= ?${upSql}`, since, ...upArgs);
+  const rangePicked = one(`SELECT COUNT(*) c FROM videos WHERE created_at >= ? AND status = 'picked'${upSql}`, since, ...upArgs);
+  const rangeDlVideo = one(`
+    SELECT COUNT(*) c FROM downloads d
+    ${uploaderId ? 'JOIN videos v ON v.id = d.video_id' : ''}
+    WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}
+  `, since, ...upArgs);
+  const rangeDlVideos = one(`
+    SELECT COUNT(DISTINCT d.video_id) c FROM downloads d
+    ${uploaderId ? 'JOIN videos v ON v.id = d.video_id' : ''}
+    WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}
+  `, since, ...upArgs);
+  const rangeStorage = Number(val(`SELECT COALESCE(SUM(size),0) v FROM videos WHERE created_at >= ?${upSql}`, since, ...upArgs));
 
   const ratedCount = one('SELECT COUNT(*) c FROM videos WHERE rating > 0');
   const avgRating = Number(val('SELECT ROUND(AVG(rating),2) v FROM videos WHERE rating > 0'));
@@ -100,8 +126,10 @@ r.get('/dashboard', requireUser, (req, res) => {
                        FROM videos WHERE created_at >= ? GROUP BY d`, since);
   const cmMap = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
                        FROM comments WHERE created_at >= ? GROUP BY d`, since);
-  const dlMap = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
+  const dlMap2 = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
                        FROM downloads WHERE created_at >= ? GROUP BY d`, since);
+  const aiDlMap = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
+                       FROM ai_downloads WHERE created_at >= ? GROUP BY d`, since);
   const dnMap = byDay(`SELECT date(updated_at/1000,'unixepoch','localtime') d, COUNT(*) c
                        FROM requests WHERE status='done' AND updated_at >= ? GROUP BY d`, since);
 
@@ -112,7 +140,8 @@ r.get('/dashboard', requireUser, (req, res) => {
       date: d,
       uploads: upMap.get(d) || 0,
       comments: cmMap.get(d) || 0,
-      downloads: dlMap.get(d) || 0,
+      downloads: dlMap2.get(d) || 0,
+      aiDownloads: aiDlMap.get(d) || 0,
       done: dnMap.get(d) || 0,
     });
   }
@@ -144,6 +173,7 @@ r.get('/dashboard', requireUser, (req, res) => {
     SELECT u.id, u.name, u.color, u.role,
       (SELECT COUNT(*) FROM comments c WHERE c.user_id = u.id) AS comments,
       (SELECT COUNT(*) FROM downloads d WHERE d.user_id = u.id) AS downloads,
+      (SELECT COUNT(*) FROM ai_downloads ad WHERE ad.user_id = u.id) AS ai_downloads,
       (SELECT COUNT(*) FROM videos v WHERE v.rated_by = u.id) AS ratings,
       (SELECT COUNT(*) FROM videos v WHERE v.uploader_id = u.id) AS uploads,
       (SELECT COUNT(*) FROM request_claims rc WHERE rc.user_id = u.id) AS claims,
@@ -152,6 +182,37 @@ r.get('/dashboard', requireUser, (req, res) => {
     FROM users u WHERE u.active = 1
     ORDER BY (comments + downloads + ratings + uploads + claims) DESC, u.created_at
   `).all();
+
+  // ---------- 拍摄上传明细（区间内，按拍摄人员分组）----------
+  const upRows = db.prepare(`
+    SELECT v.uploader_id AS id,
+           COALESCE(NULLIF(u.name, ''), '目录投递') AS name,
+           COALESCE(u.color, '#7A8699') AS color,
+           COALESCE(u.role, 'viewer') AS role,
+           COUNT(*) AS uploads,
+           SUM(CASE WHEN v.status = 'picked' THEN 1 ELSE 0 END) AS picked,
+           COALESCE(SUM(v.size), 0) AS bytes,
+           COALESCE(SUM(v.duration), 0) AS duration
+    FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
+    WHERE v.created_at >= @since
+    GROUP BY v.uploader_id
+    ORDER BY uploads DESC, bytes DESC
+    LIMIT 30
+  `).all({ since });
+  const dlRows = db.prepare(`
+    SELECT v.uploader_id AS id, COUNT(*) AS downloads, COUNT(DISTINCT d.video_id) AS downloaded
+    FROM downloads d JOIN videos v ON v.id = d.video_id
+    WHERE d.created_at >= @since AND v.created_at >= @since
+    GROUP BY v.uploader_id
+  `).all({ since });
+  const dlMap = new Map(dlRows.map(x => [x.id, x]));
+  const uploaderStats = upRows.map(x => ({
+    ...x,
+    downloads: dlMap.get(x.id)?.downloads || 0,
+    downloaded: dlMap.get(x.id)?.downloaded || 0,
+  }));
+
+  const aiJobsRange = one("SELECT COUNT(*) c FROM ai_video_jobs WHERE status = 'succeeded' AND created_at >= ?", since);
 
   // ---------- 动态流 ----------
   const recentComments = db.prepare(`
@@ -188,7 +249,8 @@ r.get('/dashboard', requireUser, (req, res) => {
   const me = req.user.id;
   const mine = {
     comments: one('SELECT COUNT(*) c FROM comments WHERE user_id=?', me),
-    downloads: one('SELECT COUNT(*) c FROM downloads WHERE user_id=?', me),
+    downloads: one('SELECT COUNT(*) c FROM downloads WHERE user_id=?', me)
+      + one('SELECT COUNT(*) c FROM ai_downloads WHERE user_id=?', me),
     ratings: one('SELECT COUNT(*) c FROM videos WHERE rated_by=?', me),
     uploads: one('SELECT COUNT(*) c FROM videos WHERE uploader_id=?', me),
     claims: one('SELECT COUNT(*) c FROM request_claims WHERE user_id=?', me),
@@ -207,7 +269,10 @@ r.get('/dashboard', requireUser, (req, res) => {
       pics: pickedCount,
       requests: { total: reqTotal, open: reqOpen, claimed: reqClaimed, done: reqDone, doneWeek: reqDoneWeek, donePrevWeek: reqDonePrevWeek, overdue: reqOverdue },
       comments: { total: commentsTotal, today: commentsToday, week: commentsWeek, prevWeek: commentsPrevWeek, videos: commentedVideos },
-      downloads: { total: downloadsTotal, today: downloadsToday, week: downloadsWeek, prevWeek: downloadsPrevWeek, videos: downloadedVideos },
+      downloads: {
+        total: downloadsTotal, today: downloadsToday, week: downloadsWeek, prevWeek: downloadsPrevWeek, videos: downloadedVideos,
+        ai: { total: aiDownloadsTotal, today: aiDownloadsToday, week: aiDownloadsWeek },
+      },
       ratings: { rated: ratedCount, avg: avgRating, five: fiveStar, fourPlus, coverage: videosTotal ? Math.round(ratedCount / videosTotal * 100) : 0 },
       qc: { pending: qcPending, bad: qcBad, ok: qcOk, avg: qcAvg, similar: simCount },
       members, activeMembers, storageBytes,
@@ -218,6 +283,20 @@ r.get('/dashboard', requireUser, (req, res) => {
     team,
     activity,
     mine,
+    // 区间统计（受 days + 拍摄人员筛选影响）
+    range: {
+      days,
+      since,
+      uploaderId,
+      uploads: rangeUploads,
+      picked: rangePicked,
+      storageBytes: rangeStorage,
+      downloadVideo: rangeDlVideo,
+      downloadVideoFiles: rangeDlVideos,
+      downloadAi: aiDownloadsRange,
+      aiJobs: aiJobsRange,
+    },
+    uploaderStats,
   });
 });
 

@@ -1761,6 +1761,98 @@ const hookSrc = fs.readFileSync(path.join(root, 'deploy', 'S99tk-crontab.sh'), '
 ok(hookSrc.includes('watchdog.sh') && hookSrc.includes('update-public-base.sh'),
   '开机钩子会补回看门狗与公网自愈两条 crontab');
 
+/* ---- v1.23.0：批量标签 / 拍摄人员筛选 / 需求参考图 / AI 成片下载记账与删除 ---- */
+// 造一条内容独特的素材（同一份 sample 会被内容指纹判重，items 为空）
+const tagMp4 = path.join(tmp, 'tag-sample.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=200x356:rate=12', '-t', '2',
+  '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', tagMp4]);
+const tagFd = new FormData();
+tagFd.append('files', new Blob([fs.readFileSync(tagMp4)], { type: 'video/mp4' }), 'tag-sample.mp4');
+tagFd.append('space', 'daily');
+tagFd.append('shootDate', new Date().toISOString().slice(0, 10));
+tagFd.append('title', '批量标签验证素材');
+const tagUp = await (await fetch(BASE + '/api/videos/upload', {
+  method: 'POST', headers: { 'x-user-id': uid }, body: tagFd,
+})).json();
+const tagVid = tagUp.items?.[0]?.id;
+ok(!!tagVid, '上传标签测试素材', JSON.stringify({ added: tagUp.added, dup: tagUp.duplicates, failed: tagUp.failed }));
+
+let bt = await call('/videos/bulk-tags', { method: 'POST', uid, body: { ids: [tagVid], tags: '爆款,待重拍', mode: 'add' } });
+ok(bt.status === 200 && bt.data.count === 1, '批量加标签', JSON.stringify(bt.data));
+let vd = await call('/videos/' + tagVid, { uid });
+ok(String(vd.data.video?.tags || '').includes('爆款'), '标签已写进素材', vd.data.video?.tags);
+
+await call('/videos/bulk-tags', { method: 'POST', uid, body: { ids: [tagVid], tags: '爆款,精选', mode: 'add' } });
+vd = await call('/videos/' + tagVid, { uid });
+ok(String(vd.data.video?.tags || '') === '爆款,待重拍,精选', '追加标签且自动去重', vd.data.video?.tags);
+
+await call('/videos/bulk-tags', { method: 'POST', uid, body: { ids: [tagVid], tags: '待重拍', mode: 'remove' } });
+vd = await call('/videos/' + tagVid, { uid });
+ok(!String(vd.data.video?.tags || '').includes('待重拍'), '批量移除标签', vd.data.video?.tags);
+
+await call('/videos/bulk-tags', { method: 'POST', uid, body: { ids: [tagVid], tags: '仅此一个', mode: 'set' } });
+vd = await call('/videos/' + tagVid, { uid });
+ok(String(vd.data.video?.tags || '') === '仅此一个', '批量覆盖标签', vd.data.video?.tags);
+
+bt = await call('/videos/bulk-tags', { method: 'POST', uid, body: { ids: [tagVid], tags: '   ' } });
+ok(bt.status === 400, '空标签被拒', String(bt.status));
+
+// 拍摄人员 facet + 筛选
+const listWithUp = await call('/videos?space=daily&limit=5', { uid });
+ok(Array.isArray(listWithUp.data.uploaders) && listWithUp.data.uploaders.some(u => u.id === uid),
+  '每日选片返回拍摄人员 facet', JSON.stringify((listWithUp.data.uploaders || []).map(u => u.name)));
+const filteredByUp = await call(`/videos?space=daily&limit=100&uploaderId=${uid}`, { uid });
+ok(filteredByUp.status === 200 && filteredByUp.data.items.length > 0
+  && filteredByUp.data.items.every(v => v.uploader_id === uid),
+  '按拍摄人员筛选生效', `${filteredByUp.data.items?.length} 条`);
+// 切换人后 facet 仍应能列出其他人（不能把自己之外的人筛没）
+const facetOnly = await call(`/videos?space=daily&limit=5&uploaderId=${uid}`, { uid });
+ok((facetOnly.data.uploaders || []).some(u => u.id === uid), '筛人后 facet 仍可见（可切回）');
+
+// 需求参考图
+const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const imgFd = new FormData();
+imgFd.append('file', new Blob([PNG_1PX], { type: 'image/png' }), 'ref.png');
+const imgUpRes = await fetch(BASE + '/api/requests/upload', { method: 'POST', headers: { 'x-user-id': uid }, body: imgFd });
+const imgUp = await imgUpRes.json().catch(() => ({}));
+ok(imgUpRes.ok && !!imgUp.name, '需求参考图上传', `${imgUpRes.status} ${imgUp.error || ''}`);
+const reqNew = await call('/requests', {
+  method: 'POST', uid,
+  body: { title: '带参考图的需求', brief: '按图拍', images: [imgUp.name, '不存在的图.png'] },
+});
+ok(reqNew.status === 201, '创建带参考图的需求', String(reqNew.status));
+const reqImgs = (() => { try { return JSON.parse(reqNew.data.request?.images || '[]'); } catch { return []; } })();
+ok(reqImgs.length === 1 && reqImgs[0] === imgUp.name, '只保留真实存在的图片', JSON.stringify(reqImgs));
+const imgGet = await fetch(`${BASE}/api/requests/img/${encodeURIComponent(imgUp.name)}?t=${mediaToken}`);
+ok(imgGet.status === 200 && (imgGet.headers.get('content-type') || '').includes('image'),
+  '需求参考图可访问', String(imgGet.status));
+await call('/requests/' + reqNew.data.request.id, { method: 'DELETE', uid });
+
+// AI 成片：下载记账 + 删除
+const aivList = await call('/aivideo/jobs?limit=50', { uid });
+const doneJob = (aivList.data.items || []).find(j => j.status === 'succeeded' && j.hasFile);
+ok(!!doneJob, '有可用的历史成片用于验证');
+if (doneJob) {
+  const dlRec = await call(`/aivideo/jobs/${doneJob.id}/download`, { method: 'POST', uid });
+  ok(dlRec.status === 200, 'AI 成片下载会记账', String(dlRec.status));
+  const dash = await call('/dashboard?days=14', { uid });
+  ok((dash.data.kpi?.downloads?.ai?.total || 0) >= 1, 'dashboard 统计到 AI 成片下载',
+    JSON.stringify(dash.data.kpi?.downloads?.ai));
+  ok(Array.isArray(dash.data.uploaderStats), 'dashboard 返回拍摄上传明细',
+    String((dash.data.uploaderStats || []).length));
+  ok(dash.data.range && typeof dash.data.range.downloadAi === 'number'
+    && typeof dash.data.range.downloadVideo === 'number', 'dashboard 返回区间上传/下载统计',
+    JSON.stringify(dash.data.range && { up: dash.data.range.uploads, dl: dash.data.range.downloadVideo }));
+  const trendHasAi = (dash.data.trend || []).every(t => 'aiDownloads' in t);
+  ok(trendHasAi && (dash.data.kpi.downloads.ai.total >= 0), '趋势数据包含 AI 成片下载');
+
+  const delJob = await call(`/aivideo/jobs/${doneJob.id}`, { method: 'DELETE', uid });
+  ok(delJob.status === 200, '删除历史成片', JSON.stringify(delJob.data));
+  const afterList = await call('/aivideo/jobs?limit=50', { uid });
+  ok(!(afterList.data.items || []).some(j => j.id === doneJob.id), '删除后不再出现在成片列表');
+}
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail) console.log('\n服务端日志片段：\n' + log.slice(-1500));
 console.log(`临时目录：${tmp}`);

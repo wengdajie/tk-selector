@@ -246,7 +246,21 @@ r.get('/videos', requireUser, (req, res) => {
   const tags = [...tagCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24)
     .map(([name, count]) => ({ name, count }));
 
-  res.json({ items: items.map(shape), total, limit, offset, dates, tags });
+  // 拍摄人员 facet：去掉 uploaderId 自身条件，这样选中某人后还能切回其他人
+  const upQs = { ...req.query };
+  delete upQs.uploaderId;
+  const fu = buildFilter(upQs);
+  const uploaders = db.prepare(`
+    SELECT v.uploader_id AS id,
+           COALESCE(NULLIF(u.name, ''), '目录投递') AS name,
+           COALESCE(u.color, '#7A8699') AS color,
+           COUNT(*) AS count
+    FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
+    ${fu.clause}
+    GROUP BY v.uploader_id ORDER BY count DESC LIMIT 40
+  `).all(fu.params);
+
+  res.json({ items: items.map(shape), total, limit, offset, dates, tags, uploaders });
 });
 
 r.get('/videos/:id', requireUser, (req, res) => {
@@ -505,6 +519,38 @@ r.post('/videos/bulk-status', requireUser, (req, res) => {
   let changed = 0;
   db.transaction(() => { for (const id of ids) changed += stmt.run(status, now, id).changes; })();
   res.json({ ok: true, count: changed, requested: ids.length, changed });
+});
+
+/** 批量加/移除/覆盖标签（运营常用：一次给一批素材打「爆款结构」「待重拍」这类标记） */
+r.post('/videos/bulk-tags', requireUser, (req, res) => {
+  const ids = normalizeIds(req.body?.ids);
+  const mode = ['add', 'remove', 'set'].includes(req.body?.mode) ? req.body.mode : 'add';
+  const tags = [...new Set(String(req.body?.tags || '')
+    .split(/[,，、\s]+/).map(s => s.trim()).filter(Boolean).map(s => s.slice(0, 20)))].slice(0, 20);
+  if (!ids.length) return res.status(400).json({ error: '未选择视频' });
+  if (ids.length > MAX_BULK) return res.status(400).json({ error: `单次最多处理 ${MAX_BULK} 条` });
+  if (!tags.length) return res.status(400).json({ error: '请填写标签' });
+  if (ids.some(id => !db.prepare('SELECT 1 FROM videos WHERE id = ?').get(id))) {
+    return res.status(404).json({ error: '部分视频不存在' });
+  }
+
+  const get = db.prepare('SELECT tags FROM videos WHERE id = ?');
+  const upd = db.prepare('UPDATE videos SET tags = ?, updated_at = ? WHERE id = ?');
+  const now = Date.now();
+  let changed = 0;
+  db.transaction(() => {
+    for (const id of ids) {
+      const cur = String(get.get(id)?.tags || '').split(',').map(s => s.trim()).filter(Boolean);
+      let next;
+      if (mode === 'set') next = tags;
+      else if (mode === 'remove') next = cur.filter(t => !tags.includes(t));
+      else next = [...new Set([...cur, ...tags])];
+      next = [...new Set(next)].slice(0, 30);
+      const val = next.join(',');
+      if (val !== cur.join(',')) { upd.run(val, now, id); changed++; }
+    }
+  })();
+  res.json({ ok: true, count: changed, requested: ids.length, tags, mode });
 });
 
 /** 单条素材立即体检（详情页按钮） */

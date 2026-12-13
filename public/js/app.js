@@ -58,6 +58,8 @@ const S = {
   stage: '',
   pipeline: null,
   tag: '',
+  uploader: '',        // 拍摄人员筛选（每日选片 / 素材库）
+  uploaders: [],       // /videos 返回的拍摄人员 facet
   sort: 'newest',
   layout: 'grid',
   selected: new Set(),
@@ -69,6 +71,8 @@ const S = {
   loading: false,
   stats: null,
   dash: null,
+  dashDays: 14,        // 仪表盘时间范围
+  dashUploader: '',    // 仪表盘拍摄人员筛选
   requests: [],
   reqCounts: {},
   reqFilter: 'active',
@@ -543,6 +547,21 @@ function renderFilterBar() {
   }
   bar.append(tags);
 
+  // 拍摄人员筛选（只列真实账号；目录投递的没有 uploader_id）
+  const people = (S.uploaders || []).filter(u => u.id);
+  if (people.length) {
+    const upSel = el('select', {
+      class: 'sortsel',
+      title: '按拍摄人员筛选',
+      onchange: e => { S.uploader = e.target.value; renderToolbar(); reload(); },
+    },
+      el('option', { value: '' }, `全部拍摄（${people.reduce((a, u) => a + u.count, 0)}）`),
+      ...people.map(u => el('option', { value: u.id }, `${u.name}（${u.count}）`)),
+    );
+    upSel.value = S.uploader;
+    bar.append(upSel);
+  }
+
   bar.append(el('div', { class: 'spacer' }));
 
   const sortSel = el('select', {
@@ -581,6 +600,7 @@ function exportCurrent() {
   if (!S.from && !S.to && S.date) p.set('date', S.date);
   if (S.q) p.set('q', S.q);
   if (S.tag) p.set('tag', S.tag);
+  if (S.uploader) p.set('uploaderId', S.uploader);
   if (S.filter === 'qcBad') p.set('qc', 'bad');
   if (S.filter === 'starred') p.set('starred', '1');
   if (S.filter === 'star4') p.set('minRating', '4');
@@ -656,9 +676,11 @@ async function reload() {
 /* ========================= 仪表盘 ========================= */
 async function loadDashboard() {
   $('#view').replaceChildren(skeleton(6));
+  const p = new URLSearchParams({ days: String(S.dashDays || 14) });
+  if (S.dashUploader) p.set('uploaderId', S.dashUploader);
   try {
     const [d, pipe] = await Promise.all([
-      api('/dashboard?days=14'),
+      api('/dashboard?' + p),
       api('/pipeline').catch(() => null),
     ]);
     S.dash = d;
@@ -790,18 +812,46 @@ function renderDashboard(d) {
     ),
   ));
 
+  // ---- 筛选条：时间范围 + 拍摄人员 ----
+  const people = (d.uploaderStats || []).filter(p => p.id);
+  const upSel = people.length
+    ? el('select', {
+        class: 'sortsel', title: '只统计某位拍摄人员的上传与素材下载',
+        onchange: e => { S.dashUploader = e.target.value; loadDashboard(); },
+      },
+        el('option', { value: '' }, '全部拍摄人员'),
+        ...people.map(p => el('option', { value: p.id }, `${p.name}（${p.uploads} 条）`)),
+      )
+    : null;
+  if (upSel) upSel.value = S.dashUploader;
+
+  root.append(el('div', { class: 'dash-filter' },
+    el('span', { class: 'dash-filter-lbl' }, '统计范围'),
+    el('div', { class: 'seg' },
+      ...[7, 14, 30, 60].map(n => el('button', {
+        class: S.dashDays === n ? 'on' : '', type: 'button',
+        onclick: () => { S.dashDays = n; loadDashboard(); },
+      }, `${n} 天`))),
+    upSel,
+    el('span', { style: { flex: 1 } }),
+    el('span', { class: 'dash-filter-hint' },
+      d.range?.uploaderId
+        ? `区间上传 ${d.range.uploads} 条 · 素材被下载 ${d.range.downloadVideo} 次`
+        : `区间上传 ${d.range?.uploads ?? 0} 条 · 素材被下载 ${d.range?.downloadVideo ?? 0} 次 · AI 成片下载 ${d.range?.downloadAi ?? 0} 次`),
+  ));
+
   // ---- KPI ----
   root.append(el('div', { class: 'kpi-grid' },
     kpiCard({ ico: 'video', label: '今日新增素材', value: k.videosToday, unit: '条', foot: `总计 ${k.videosTotal} 条` }),
     kpiCard({ cls: 'gd', ico: 'star', label: '平均评分', value: k.ratings.avg, decimals: 1, unit: '/ 5', foot: `${k.ratings.rated} 条已评 · 覆盖 ${k.ratings.coverage}%` }),
     kpiCard({ cls: 'pk', ico: 'comment', label: '评论总数', value: k.comments.total, unit: '条', deltaInfo: delta(k.comments.week, k.comments.prevWeek), foot: '较上周' }),
-    kpiCard({ cls: 'cy', ico: 'download', label: '下载次数', value: k.downloads.total, unit: '次', deltaInfo: delta(k.downloads.week, k.downloads.prevWeek), foot: '较上周' }),
+    kpiCard({ cls: 'cy', ico: 'download', label: '下载次数', value: k.downloads.total + (k.downloads.ai?.total || 0), unit: '次', deltaInfo: delta(k.downloads.week, k.downloads.prevWeek), foot: `素材 ${k.downloads.total} · AI 成片 ${k.downloads.ai?.total || 0}` }),
     kpiCard({ cls: 'gn', ico: 'check', label: '已完成需求', value: k.requests.done, unit: '个', deltaInfo: delta(k.requests.doneWeek, k.requests.donePrevWeek), foot: `共 ${k.requests.total} 个` }),
     kpiCard({ cls: 'pk', ico: 'flame', label: '体检异常素材', value: k.qc.bad, unit: '条', foot: `平均 ${k.qc.avg || 0} 分 · 待检 ${k.qc.pending} · 相似 ${k.qc.similar}` }),
   ));
 
   // ---- 趋势 ----
-  const maxV = Math.max(1, ...d.trend.flatMap(t => [t.uploads, t.comments, t.downloads]));
+  const maxV = Math.max(1, ...d.trend.flatMap(t => [t.uploads, t.comments, t.downloads, t.aiDownloads || 0]));
   const H = 132;
   const seg = (cls, v) => el('i', {
     class: `bar-seg ${cls}`,
@@ -811,21 +861,23 @@ function renderDashboard(d) {
     },
   });
   const chart = el('div', { class: 'chart' },
-    ...d.trend.map(t => el('div', { class: 'bar-col', title: `${t.date} · 素材 ${t.uploads} / 评论 ${t.comments} / 下载 ${t.downloads}` },
+    ...d.trend.map(t => el('div', { class: 'bar-col', title: `${t.date} · 素材 ${t.uploads} / 评论 ${t.comments} / 素材下载 ${t.downloads} / AI 成片下载 ${t.aiDownloads || 0}` },
       el('div', { class: 'bar-stack' },
         seg('up', t.uploads),
         seg('cm', t.comments),
         seg('dl', t.downloads),
+        seg('ai', t.aiDownloads || 0),
       ),
       el('span', { class: 'bar-x' }, shortDate(t.date)),
     )),
   );
 
-  const trendPanel = panel('近 14 天动态', '素材入库 / 评论 / 下载', chart,
+  const trendPanel = panel(`近 ${d.days} 天动态`, '素材入库 / 评论 / 素材下载 / AI 成片下载', chart,
     el('div', { class: 'legend' },
       el('span', {}, el('i', { class: 'l-up' }), '素材'),
       el('span', {}, el('i', { class: 'l-cm' }), '评论'),
-      el('span', {}, el('i', { class: 'l-dl' }), '下载'),
+      el('span', {}, el('i', { class: 'l-dl' }), '素材下载'),
+      el('span', {}, el('i', { class: 'l-ai' }), 'AI 成片'),
     ));
 
   // ---- 评分分布 ----
@@ -869,10 +921,10 @@ function renderDashboard(d) {
     : emptyState({ icon: '★', title: '还没有评分', message: '在选片时点星星打分，高分素材会出现在这里' });
 
   // ---- 团队 ----
-  const maxAct = Math.max(1, ...d.team.map(t => t.comments + t.downloads + t.ratings + t.uploads + t.claims));
+  const maxAct = Math.max(1, ...d.team.map(t => t.comments + t.downloads + (t.ai_downloads || 0) + t.ratings + t.uploads + t.claims));
   const teamBody = el('div', { class: 'team-list' },
     ...d.team.slice(0, 8).map(t => {
-      const act = t.comments + t.downloads + t.ratings + t.uploads + t.claims;
+      const act = t.comments + t.downloads + (t.ai_downloads || 0) + t.ratings + t.uploads + t.claims;
       return el('div', { class: 'team-row' },
         el('div', { class: 'team-name' },
           avatarMini(t.name, t.color),
@@ -959,8 +1011,63 @@ function renderDashboard(d) {
       el('b', {}, String(val)), el('span', {}, label))),
   );
 
+  // ---- 上传与下载明细（受顶部时间范围 + 拍摄人员筛选）----
+  const upStats = d.uploaderStats || [];
+  const maxUp = Math.max(1, ...upStats.map(x => x.uploads));
+  const upTable = upStats.length
+    ? el('div', { class: 'upt' },
+        el('div', { class: 'upt-row head' },
+          el('span', {}, '拍摄人员'),
+          el('span', {}, '上传'),
+          el('span', {}, '已选'),
+          el('span', {}, '被下载'),
+          el('span', {}, '占用'),
+        ),
+        ...upStats.map(u => el('div', { class: 'upt-row' },
+          el('div', { class: 'upt-name' },
+            avatarMini(u.name, u.color),
+            el('b', {}, u.name),
+            el('div', { class: 'upt-bar' }, el('i', { style: { width: (u.uploads / maxUp * 100) + '%' } })),
+          ),
+          el('span', {}, String(u.uploads)),
+          el('span', {}, String(u.picked || 0)),
+          el('span', {}, String(u.downloads || 0)),
+          el('span', {}, fmtBytes(u.bytes || 0)),
+        )),
+      )
+    : emptyState({ icon: '◔', title: '这段时间没有上传', message: '换个时间范围或拍摄人员试试' });
+
+  const range = d.range || {};
+  const mixVideo = range.downloadVideo || 0;
+  const mixAi = range.downloadAi || 0;
+  const mixTotal = Math.max(1, mixVideo + mixAi);
+  const mixBody = el('div', {},
+    el('div', { class: 'mix-nums' },
+      el('div', { class: 'mix-item' },
+        el('b', {}, String(mixVideo)), el('span', {}, '素材下载（次）')),
+      el('div', { class: 'mix-item ai' },
+        el('b', {}, String(mixAi)), el('span', {}, 'AI 成片下载（次）')),
+    ),
+    el('div', { class: 'mix-bar' },
+      el('i', { style: { width: (mixVideo / mixTotal * 100) + '%' } }),
+      el('i', { class: 'ai', style: { width: (mixAi / mixTotal * 100) + '%' } }),
+    ),
+    el('p', { class: 'mix-note' },
+      `近 ${d.days} 天共下载 ${mixVideo + mixAi} 次；同期 AI 出片 ${range.aiJobs || 0} 条`),
+    el('div', { class: 'mix-sub' },
+      el('span', {}, `区间上传 ${range.uploads || 0} 条`),
+      el('span', {}, `已选 ${range.picked || 0} 条`),
+      el('span', {}, `占用 ${fmtBytes(range.storageBytes || 0)}`),
+    ),
+  );
+
   // 拍摄产出：紧跟 KPI，只统计拍摄成员入片数量
   root.append(dashSection('拍摄产出', '谁这个月拍得多，一眼看清', membersPanel()));
+
+  root.append(dashSection('上传与下载明细', `${d.days} 天 · 拍摄上传量 与 运营下载构成`,
+    el('div', { class: 'dash-cols' },
+      panel('拍摄上传', '按人看上传 / 被下载 / 占用', upTable),
+      panel('下载构成', '素材下载 vs AI 成片下载', mixBody))));
 
   root.append(dashSection('内容与流水线', '入库趋势、评分分布、筛选推进', 
     el('div', { class: 'dash-cols' }, trendPanel, distPanel),
@@ -1090,6 +1197,7 @@ function aivHistoryBody() {
       el('div', { class: 'aiv-hacts' },
         el('button', { class: 'aiv-mini', type: 'button', onclick: () => openAiJobPreview(j) }, '预览'),
         el('button', { class: 'aiv-mini', type: 'button', onclick: e => downloadAiJob(j, e.currentTarget) }, '下载'),
+        el('button', { class: 'aiv-mini danger', type: 'button', onclick: e => deleteAiJob(j, e.currentTarget) }, '删除'),
       ),
     )),
   );
@@ -1641,11 +1749,33 @@ function openAiJobPreview(job) {
   });
 }
 
+async function deleteAiJob(job, btn) {
+  if (!await confirmDialog({
+    title: '删除 AI 成片',
+    message: `将删除这条成片（${job.modelLabel}）和它的封面、NAS 副本，不可恢复。`,
+    confirmText: '删除', danger: true,
+  })) return;
+  btn.disabled = true;
+  btn.textContent = '删除中…';
+  try {
+    await api(`/aivideo/jobs/${job.id}`, { method: 'DELETE' });
+    S.aivideoJobs = (S.aivideoJobs || []).filter(j => j.id !== job.id);
+    renderAiVideoView();
+    toast('成片已删除');
+  } catch (e) {
+    toast(e.message, 'err');
+    btn.disabled = false;
+    btn.textContent = '删除';
+  }
+}
+
 async function downloadAiJob(job, btn) {
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = '下载中…';
   try {
+    // 先记账（dashboard 要区分「素材下载」和「AI 成片下载」），失败不挡下载
+    api(`/aivideo/jobs/${job.id}/download`, { method: 'POST' }).catch(() => null);
     const res = await fetch(mediaUrl(`/api/aivideo/jobs/${job.id}/file`));
     if (!res.ok) throw new Error(`下载失败 (${res.status})`);
     const blob = await res.blob();
@@ -1677,6 +1807,7 @@ async function loadVideos(append = false) {
   }
   if (S.q) p.set('q', S.q);
   if (S.tag) p.set('tag', S.tag);
+  if (S.uploader) p.set('uploaderId', S.uploader);
   if (S.filter === 'new' || S.filter === 'picked') p.set('status', S.filter);
   if (S.filter === 'notDownloaded') p.set('notDownloaded', '1');
   if (S.filter === 'hasComments') p.set('hasComments', '1');
@@ -1690,6 +1821,7 @@ async function loadVideos(append = false) {
     S.items = append ? [...S.items, ...data.items] : data.items;
     S.dates = data.dates;
     S.tags = data.tags;
+    S.uploaders = data.uploaders || [];
     S.total = data.total;
     renderToolbar();
     renderList();
@@ -2845,6 +2977,90 @@ async function rateVideo(v, rating) {
   }
 }
 
+function openBulkTags(ids) {
+  if (!ids?.length) return;
+  let mode = 'add';
+  const chosen = new Set();
+  const input = el('input', { type: 'text', placeholder: '输入标签后回车，例如：爆款结构、待重拍' });
+
+  const chips = el('div', { class: 'tagchips' });
+  const paintChips = () => {
+    chips.replaceChildren(...[...chosen].map(t => el('button', {
+      class: 'tchip on', type: 'button', title: '移除',
+      onclick: () => { chosen.delete(t); paintChips(); },
+    }, `${t} ✕`)));
+    if (!chosen.size) chips.append(el('span', { style: { fontSize: '11px', color: 'var(--tx3)' } }, '还没选标签'));
+  };
+  const addTag = raw => {
+    const t = String(raw || '').trim().slice(0, 20);
+    if (!t) return;
+    chosen.add(t);
+    paintChips();
+  };
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    addTag(input.value);
+    input.value = '';
+  });
+
+  // 已有标签一键复用（按当前筛选结果里出现频次排序）
+  const quick = el('div', { class: 'tagchips' },
+    ...(S.tags || []).filter(t => !chosen.has(t.name)).slice(0, 12).map(t => el('button', {
+      class: 'tchip', type: 'button',
+      onclick: () => { addTag(t.name); paintChips(); },
+    }, t.name)));
+
+  const modeSeg = el('div', { class: 'seg' },
+    ...[['add', '追加'], ['remove', '移除'], ['set', '覆盖']].map(([k, label]) => el('button', {
+      class: mode === k ? 'on' : '', type: 'button',
+      onclick: e => {
+        mode = k;
+        modeSeg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === e.currentTarget));
+      },
+    }, label)));
+
+  paintChips();
+
+  openModal({
+    title: `给 ${ids.length} 条素材打标签`,
+    body: el('div', { class: 'modal-body', style: { paddingTop: '4px', paddingBottom: '8px' } },
+      el('div', { class: 'field' }, el('label', {}, '标签'), input),
+      chips,
+      (S.tags || []).length
+        ? el('div', { class: 'field', style: { marginTop: '12px' } },
+            el('label', {}, '现有标签'), quick)
+        : null,
+      el('div', { class: 'field', style: { marginTop: '12px' } },
+        el('label', {}, '处理方式'), modeSeg),
+      el('p', { style: { fontSize: '11px', color: 'var(--tx3)', lineHeight: 1.7, marginTop: '10px' } },
+        '追加＝保留原标签再补；移除＝从这些素材上删掉选中标签；覆盖＝整组替换。'),
+    ),
+    footer: [
+      el('button', { class: 'btn btn-ghost', onclick: () => closeModal() }, '取消'),
+      el('button', {
+        class: 'btn btn-primary',
+        onclick: async () => {
+          if (input.value.trim()) { addTag(input.value); input.value = ''; }
+          const tags = [...chosen];
+          if (!tags.length) return toast('请先填一个标签', 'err');
+          try {
+            const r = await api('/videos/bulk-tags', { method: 'POST', body: { ids, tags, mode } });
+            closeModal();
+            toast(r.count
+              ? `已更新 ${r.count} 条素材的标签`
+              : '这些素材本来就是这个标签，没有变化');
+            S.selected.clear();
+            updateBulkBar();
+            reload();
+          } catch (e) { toast(e.message, 'err'); }
+        },
+      }, '确定'),
+    ],
+  });
+  setTimeout(() => input.focus(), 60);
+}
+
 function openBulkRate() {
   const ids = [...S.selected];
   if (!ids.length) return;
@@ -3233,6 +3449,10 @@ async function onBulkAction(e) {
   }
   if (act === 'rate') {
     openBulkRate();
+    return;
+  }
+  if (act === 'tags') {
+    openBulkTags(ids);
     return;
   }
   if (act === 'pick') {
@@ -3895,6 +4115,7 @@ function openEditVideo(v) {
 
 /* ========================= 需求 ========================= */
 function openRequestModal() {
+  const imgs = [];   // { name, url }（已上传到服务端）
   const title = el('input', { type: 'text', placeholder: '例如：需要 3 条厨房收纳的痛点开场', maxlength: 80 });
   const brief = el('textarea', { placeholder: '具体要什么：产品、场景、时长、出镜要求、参考视频…' });
   const priority = el('select', {},
@@ -3908,12 +4129,53 @@ function openRequestModal() {
   const due = el('input', { type: 'date' });
   const tags = el('input', { type: 'text', placeholder: '用逗号分隔，例如：厨房,开箱' });
 
+  const imgWrap = el('div', { class: 'rq-imgs' });
+  const paintImgs = () => {
+    imgWrap.replaceChildren(
+      ...imgs.map((im, i) => el('span', { class: 'rq-img' },
+        el('img', { src: mediaUrl(im.url), alt: '', loading: 'lazy' }),
+        el('button', {
+          class: 'aiv-x', type: 'button', title: '移除',
+          onclick: () => { imgs.splice(i, 1); paintImgs(); },
+        }, '×'),
+      )),
+      imgs.length < 6
+        ? el('button', {
+            class: 'rq-img rq-img-add', type: 'button', title: '添加参考图（最多 6 张）',
+            onclick: pickImgs,
+          }, '＋')
+        : null,
+    );
+  };
+  const pickImgs = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+    input.multiple = true;
+    input.onchange = async () => {
+      const files = [...(input.files || [])].slice(0, 6 - imgs.length);
+      for (const f of files) {
+        if (f.size > 10 * 1024 * 1024) { toast(`${f.name} 超过 10MB`, 'err'); continue; }
+        const fd = new FormData();
+        fd.append('file', f);
+        try {
+          const r = await api('/requests/upload', { method: 'POST', body: fd });
+          imgs.push({ name: r.name, url: r.url });
+          paintImgs();
+        } catch (e) { toast(`${f.name} 上传失败：${e.message}`, 'err'); }
+      }
+    };
+    input.click();
+  };
+  paintImgs();
+
   openModal({
     title: '发布视频需求',
     wide: true,
     body: el('div', { class: 'modal-body' },
       el('div', { class: 'field' }, el('label', {}, '需求标题'), title),
       el('div', { class: 'field' }, el('label', {}, '具体描述'), brief),
+      el('div', { class: 'field' }, el('label', {}, '参考图'), imgWrap),
       el('div', { class: 'field-row' },
         el('div', { class: 'field' }, el('label', {}, '优先级'), priority),
         el('div', { class: 'field' }, el('label', {}, '截止日期'), due),
@@ -3935,6 +4197,7 @@ function openRequestModal() {
               body: {
                 title: title.value, brief: brief.value, priority: priority.value,
                 platform: platform.value, dueDate: due.value, tags: tags.value,
+                images: imgs.map(x => x.name),
               },
             });
             closeModal();
@@ -3956,6 +4219,7 @@ async function openRequestDetail(id) {
   try { data = await api('/requests/' + id); } catch (e) { return toast(e.message, 'err'); }
   const q = data.request;
   const mine = data.claims.some(c => c.id === S.user.id);
+  const reqImgs = (() => { try { return JSON.parse(q.images || '[]'); } catch { return []; } })();
 
   const body = el('div', { class: 'modal-body' },
     el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap' } },
@@ -3967,6 +4231,14 @@ async function openRequestDetail(id) {
     ),
     el('h3', { style: { fontSize: '17px', fontWeight: 650, lineHeight: 1.4 } }, q.title),
     q.brief ? el('p', { style: { fontSize: '12.5px', color: 'var(--tx2)', lineHeight: 1.75, marginTop: '10px', whiteSpace: 'pre-wrap' } }, q.brief) : null,
+    reqImgs.length
+      ? el('div', { class: 'rq-imgs', style: { marginTop: '12px' } },
+          ...reqImgs.map(n => el('a', {
+            class: 'rq-img', target: '_blank', rel: 'noopener',
+            href: mediaUrl(`/api/requests/img/${encodeURIComponent(n)}`),
+            title: '点击查看大图',
+          }, el('img', { src: mediaUrl(`/api/requests/img/${encodeURIComponent(n)}`), alt: '', loading: 'lazy' }))))
+      : null,
     q.tags ? el('div', { style: { display: 'flex', gap: '6px', marginTop: '12px', flexWrap: 'wrap' } },
       ...q.tags.split(',').filter(Boolean).map(t => el('span', { class: 'pill' }, t))) : null,
     el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '16px', fontSize: '11.5px', color: 'var(--tx3)' } },

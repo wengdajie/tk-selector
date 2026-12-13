@@ -1,10 +1,69 @@
 'use strict';
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const multer = require('multer');
 const db = require('../db');
+const config = require('../config');
 const { requireUser } = require('../middleware');
 const { uuid } = require('../lib/util');
 
 const r = express.Router();
+
+/* ---------------- 需求参考图 ---------------- */
+const imgDir = path.join(config.dataDir, 'requests', 'img');
+fs.mkdirSync(imgDir, { recursive: true });
+const tmpDir = path.join(config.dataDir, 'tmp');
+fs.mkdirSync(tmpDir, { recursive: true });
+
+const IMG_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif',
+};
+const MAX_IMAGES = 6;
+
+const imgUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, tmpDir),
+    filename: (req, file, cb) => cb(null, `rq-${uuid()}${path.extname(file.originalname).toLowerCase()}`),
+  }),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    if (!/^image\//.test(file.mimetype || '')) {
+      return cb(Object.assign(new Error(`不是图片：${file.originalname}`), { status: 400 }));
+    }
+    cb(null, true);
+  },
+});
+
+/** 只保留真实存在、且文件名安全的图片（最多 6 张） */
+function normalizeImages(v) {
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.map(x => path.basename(String(x || ''))).filter(Boolean))]
+    .filter(n => fs.existsSync(path.join(imgDir, n)))
+    .slice(0, MAX_IMAGES);
+}
+
+r.post('/requests/upload', requireUser, imgUpload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: '没有收到图片' });
+  const name = path.basename(req.file.path);
+  try {
+    fs.renameSync(req.file.path, path.join(imgDir, name));
+  } catch {
+    try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+    return res.status(500).json({ error: '保存图片失败' });
+  }
+  res.json({ ok: true, name, url: `/api/requests/img/${encodeURIComponent(name)}`, size: req.file.size });
+});
+
+r.get('/requests/img/:name', requireUser, (req, res) => {
+  const name = path.basename(String(req.params.name || ''));
+  const abs = path.join(imgDir, name);
+  if (!fs.existsSync(abs)) return res.status(404).end();
+  res.setHeader('Content-Type', IMG_MIME[path.extname(name).toLowerCase()] || 'application/octet-stream');
+  res.setHeader('Cache-Control', 'private, max-age=604800');
+  res.sendFile(abs);
+});
 
 const SELECT = `
   SELECT q.*, u.name AS creator_name, u.color AS creator_color,
@@ -55,10 +114,11 @@ r.post('/requests', requireUser, (req, res) => {
   const priority = ['high', 'normal', 'low'].includes(req.body?.priority) ? req.body.priority : 'normal';
   const due = /^\d{4}-\d{2}-\d{2}$/.test(req.body?.dueDate || '') ? req.body.dueDate : null;
   const tags = String(req.body?.tags || '').split(',').map(s => s.trim()).filter(Boolean).join(',');
-  db.prepare(`INSERT INTO requests (id,title,brief,priority,platform,due_date,status,tags,created_by,created_at,updated_at)
-              VALUES (?,?,?,?,?,?, 'open', ?,?,?,?)`)
+  const images = JSON.stringify(normalizeImages(req.body?.images));
+  db.prepare(`INSERT INTO requests (id,title,brief,priority,platform,due_date,status,tags,images,created_by,created_at,updated_at)
+              VALUES (?,?,?,?,?,?, 'open', ?,?,?,?,?)`)
     .run(id, title, String(req.body?.brief || '').slice(0, 2000), priority,
-      String(req.body?.platform || 'TikTok').slice(0, 24), due, tags, req.user.id, now, now);
+      String(req.body?.platform || 'TikTok').slice(0, 24), due, tags, images, req.user.id, now, now);
   res.status(201).json({ request: db.prepare(`${SELECT} WHERE q.id = ?`).get(id) });
 });
 
@@ -89,9 +149,10 @@ r.patch('/requests/:id', requireUser, (req, res) => {
     tags: body.tags !== undefined
       ? String(body.tags).split(',').map(s => s.trim()).filter(Boolean).join(',')
       : q.tags,
+    images: body.images !== undefined ? JSON.stringify(normalizeImages(body.images)) : (q.images || ''),
   };
   db.prepare(`UPDATE requests SET title=@title,brief=@brief,priority=@priority,platform=@platform,
-    due_date=@due_date,status=@status,tags=@tags,updated_at=@updated_at WHERE id=@id`)
+    due_date=@due_date,status=@status,tags=@tags,images=@images,updated_at=@updated_at WHERE id=@id`)
     .run({ ...next, updated_at: Date.now(), id: q.id });
 
   // 有人认领时状态自动推进

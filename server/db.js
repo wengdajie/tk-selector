@@ -155,6 +155,16 @@ CREATE TABLE IF NOT EXISTS ai_video_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_aivideo_status ON ai_video_jobs(status, created_at DESC);
 
+-- v1.23.0：AI 成片下载记录（与素材下载分开统计，dashboard 要区分「拍摄素材」和「AI 成片」）
+CREATE TABLE IF NOT EXISTS ai_downloads (
+  id         TEXT PRIMARY KEY,
+  job_id     TEXT NOT NULL,
+  user_id    TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_downloads_job ON ai_downloads(job_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_downloads_user ON ai_downloads(user_id, created_at DESC);
+
 `);
 
 // ---------- 轻量迁移 ----------
@@ -196,6 +206,8 @@ const migrations = [
   ['users', 'notify_key', 'ALTER TABLE users ADD COLUMN notify_key TEXT'],
   // ---- v1.10.0：播放代理（HEVC 原片转 H.264 播放版）----
   ['videos', 'proxy_state', 'ALTER TABLE videos ADD COLUMN proxy_state TEXT'],
+  // ---- v1.23.0：视频需求支持参考图片 ----
+  ['requests', 'images', "ALTER TABLE requests ADD COLUMN images TEXT NOT NULL DEFAULT ''"],
 ];
 for (const [table, col, sql] of migrations) {
   if (!hasColumn(table, col)) {

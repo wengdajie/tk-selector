@@ -407,6 +407,42 @@ function cancel(id) {
   return shape(Q.get.get(id));
 }
 
+/** 删除历史成片：DB 记录 + 成片 + 封面 + NAS 副本（任务还在跑的先拒绝） */
+function remove(id) {
+  const row = Q.get.get(id);
+  if (!row) throw Object.assign(new Error('任务不存在'), { status: 404 });
+  if (row.status === 'queued' || row.status === 'running') {
+    throw Object.assign(new Error('任务还在队列里，先取消再删除'), { status: 400 });
+  }
+
+  const targets = new Set();
+  for (const rel of [row.result_path, row.cover_path]) {
+    const abs = jobFileAbs(rel);
+    if (abs) targets.add(abs);
+  }
+  if (row.save_path) {
+    // NAS 可浏览副本在 dataDir 下（exports/ai-video/…）
+    targets.add(path.join(config.dataDir, row.save_path));
+    const nas = settings.getAiVideo().nasDataPath;
+    if (nas) targets.add(path.join(nas, row.save_path));
+  }
+
+  const removed = [];
+  const failed = [];
+  for (const abs of targets) {
+    try {
+      if (fs.existsSync(abs)) { fs.unlinkSync(abs); removed.push(abs); }
+    } catch (e) {
+      failed.push(`${abs}: ${e.message}`);
+    }
+  }
+
+  db.prepare('DELETE FROM ai_downloads WHERE job_id = ?').run(id);
+  db.prepare('DELETE FROM ai_video_jobs WHERE id = ?').run(id);
+  console.log(`[aivideo] ${id} 已删除（文件 ${removed.length} 个${failed.length ? `，失败 ${failed.length}` : ''}）`);
+  return { ok: true, id, removedFiles: removed.length, failed };
+}
+
 function list(limit = 30) {
   return Q.list.all(Math.min(100, Math.max(1, limit))).map(shape);
 }
@@ -442,4 +478,4 @@ function start() {
   console.log('[aivideo] 单条队列启动');
 }
 
-module.exports = { MODELS, enqueue, cancel, list, snapshot, start, tick, state, shape, jobFileAbs };
+module.exports = { MODELS, enqueue, cancel, remove, list, snapshot, start, tick, state, shape, jobFileAbs };

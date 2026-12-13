@@ -365,6 +365,27 @@ r.post('/aivideo/jobs/:id/cancel', requireUser, (req, res) => {
   catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
+/** 删除历史成片：创建者或管理员；任务记录、成片、封面、NAS 副本一起清掉 */
+r.delete('/aivideo/jobs/:id', requireUser, (req, res) => {
+  const row = db.prepare('SELECT id, created_by, status FROM ai_video_jobs WHERE id = ?').get(req.params.id);
+  if (!row) return res.status(404).json({ error: '任务不存在' });
+  if (row.created_by !== req.user.id && req.user.role !== 'admin') {
+    return res.status(403).json({ error: '只有创建者或管理员可以删除' });
+  }
+  try { res.json(aivideo.remove(req.params.id)); }
+  catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+/** 下载埋点：dashboard 要把「AI 成片下载」和「素材下载」分开统计 */
+r.post('/aivideo/jobs/:id/download', requireUser, (req, res) => {
+  const row = db.prepare('SELECT id, status FROM ai_video_jobs WHERE id = ?').get(req.params.id);
+  if (!row) return res.status(404).json({ error: '任务不存在' });
+  if (row.status !== 'succeeded') return res.status(400).json({ error: '只有已完成的成片能下载' });
+  db.prepare('INSERT INTO ai_downloads (id, job_id, user_id, created_at) VALUES (?,?,?,?)')
+    .run(uuid(), row.id, req.user.id, Date.now());
+  res.json({ ok: true });
+});
+
 /**
  * 成片文件：新任务存在 data/aivideo/out（不进素材库），
  * 旧任务曾入库，仍在 media/<space>/... —— 两者都用 jobFileAbs 兼容定位。
