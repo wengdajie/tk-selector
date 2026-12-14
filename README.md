@@ -2,6 +2,16 @@
 
 给 TikTok 内容团队用的视频选片 / 素材管理 / 需求协作工具。跑在本地 NAS 上，Docker 单容器部署，数据不出内网。
 
+## v1.24.0 升级提示
+
+本地源码包的部署步骤见 [群晖升级与验收](docs/nas-1.24.md)。
+
+- 先备份数据与 Compose 配置。建议重新构建镜像，确保入口脚本和依赖生效。旧环境保留原来的端口、目录和 UID/GID。要启用宿主机故障恢复，需同步更新 [看门狗与开机钩子](#崩溃自愈自动重启)。
+- 升级后重新登录一次。会话保存在 SQLite，浏览器使用有效期 7 天的 HttpOnly Cookie。调用业务接口的脚本应先登录，保留 Cookie 并发送同一账号的 `X-User-Id`。以前只发送 ID 的脚本需要适配。退出登录撤销当前会话，修改密码撤销旧会话。签名媒体链接只用于读取媒体和导出，仍有单独的有效期。
+- 管理员在旧版本运行日志中可能留下初始密码，仍使用初始密码的团队请尽快更改。公网部署需按实际需求限制注册与缩略图访问，群通知仍会使用公开缩略图地址。
+- NAS 配置建议设 `MEDIA_CONCURRENCY=1` 让转码、抽帧和体检共用一个执行名额，未配置时默认 2。`FFMPEG_THREADS=1` 约束单次任务线程。`AIVIDEO_MAX_REF_MB` 限制单个 AI 视频任务的本地参考文件总量，默认 64 MiB。`FIX_PERMISSIONS=always` 可在迁移文件后强制递归修复权限，平时按需执行。
+- `/healthz` 反映 API 响应，`/readyz` 额外检查数据库可读性和核心目录权限。后台任务仍需观察队列状态与错误日志。
+
 ## 界面预览
 
 浅色 / 深色两套主题，右上角一键切换（跟随浏览器记住选择）。左浅色、右深色：
@@ -396,7 +406,7 @@ AI 接入走 OpenAI 兼容协议，默认指向 [grsai.com](https://grsai.com/) 
 curl -fsSL https://raw.githubusercontent.com/wengadajie/tk-selector/main/scripts/nas-upgrade.sh -o /tmp/up.sh && sh /tmp/up.sh
 ```
 
-脚本会：备份 `public`/`server` → 从 GitHub 下载最新源码 → 覆盖（不动 `data`）→ 重启容器 → 打印当前版本。整个过程十几秒。
+脚本在临时目录备份旧文件，仅更新源码、部署脚本和构建文件，保留本地 Compose、环境配置与数据。源码挂载模式会核对依赖声明，重启后轮询 `/readyz`。复制、重启或就绪检查失败时尝试恢复旧文件。此操作不会逆转数据库迁移，也不会清除新版本新增的文件。没有挂载源码时需手动构建镜像。
 
 ### 方式 B：用 CI 构建好的镜像（推荐，不用在本机构建）
 
@@ -482,7 +492,8 @@ data/
 ## 本地开发
 
 ```bash
-npm install
+# 推荐 Node 22，与容器版本保持一致。切换 Node 主版本后重新安装原生依赖。
+npm ci
 npm start          # http://127.0.0.1:8080
 ```
 
@@ -492,7 +503,7 @@ npm start          # http://127.0.0.1:8080
 
 ```bash
 node scripts/seed-demo.mjs       # 3 条需求 + 认领 + 评论 + 下载记录
-node scripts/smoke.mjs           # 38 项接口冒烟测试
+node scripts/smoke.mjs           # 指向专用测试环境，会新增和修改业务数据
 ```
 
 验证脚本（各自起独立服务或指定地址）：
@@ -500,16 +511,14 @@ node scripts/smoke.mjs           # 38 项接口冒烟测试
 ```bash
 node scripts/verify-qc.mjs        # 14 项：体检 / 响度 / 感知去重
 node scripts/verify-pipeline.mjs  # 11 项：流水线 / 五维评分
-node scripts/verify-scripts.mjs   # 133 项：AI 拆解全链路 + 群通知推送 + 连接测试（内置假中转站与假 webhook，不消耗额度）
+npm test                         # 临时库恢复测试与端到端测试，端口 8199 需空闲
+sh scripts/verify-watchdog.sh    # 13 个模拟场景，不需要访问真实 Docker
 ```
 
 演示数据只写进 `data/app.db`，正式部署前删掉 `data/` 目录即可从零开始。
 
 调试用 URL 参数：
 
-- `?as=<用户ID>` 指定身份进入（`/api/users` 能看到 ID）  
-  |  |  |  |  |  
-  | --- | --- | --- | --- |
 - `?view=library|requests|records|members` 直接打开某个视图
 - `?layout=list` 列表模式  
   |  |  |  
@@ -519,27 +528,21 @@ node scripts/verify-scripts.mjs   # 133 项：AI 拆解全链路 + 群通知推�
 
 ## 崩溃自愈（自动重启）
 
-进程崩了、卡死了都希望能自己站起来，这里有**三层**兜底：
+容器启用 `restart: unless-stopped`。未捕获的致命错误会尝试记录到 `data/logs/crash.log`，然后非零退出。正常异步接口异常单独处理。重启时清理半成品并主动续跑转码，AI 视频任务如缺少远端编号则暂停重提，避免重复计费。
 
-| 层 | 机制 | 覆盖场景 | 恢复时间 |
-|---|---|---|---|
-| 1 | `restart: unless-stopped` | 进程崩溃退出（含 OOM 被杀） | 秒级 |
-| 2 | 进程内 `uncaughtException` / `unhandledRejection` 兜底 | 未捕获异常：先把现场写进 `data/logs/crash.log`，再以非 0 退出交给 Docker 拉起 | 秒级 |
-| 3 | NAS 看门狗 `deploy/watchdog.sh`（cron 每 2 分钟） | 进程**活着但卡死**（健康检查连续失败 ≥3 次且 `/healthz` 不通）、Docker 重启后停在 `created`、隧道容器停了 | ≤2 分钟 |
+宿主机看门狗每两分钟执行一次。镜像健康检查连续失败至少 3 次且 HTTP 无法确认正常时才重启，无镜像探针时需连续 3 轮 HTTP 失败。轮询周期不代表恢复时间上限。主容器处于 created、OOM 或异常退出时尝试启动，退出码 0、137、143 且无 OOM 标记时保留停止状态。主容器每 15 分钟最多尝试恢复 3 次。Docker 不可用、容器不存在、持续 restarting 或 dead 时写日志，不擅自重建。
 
-看门狗不会去启动「人工 stop 的容器」（避免和运维操作打架），只有在容器重启策略被改成 `no/空` 时才兜底 start。
+**部署到群晖后**，在项目根目录用 root 安装或更新启动钩子。使用源码挂载时，旧版看门狗不会因应用重启而自动升级。钩子识别 `/volume1/docker/tk/tk-selector` 和 `/volume1/docker/tk-selector`。自定义路径可在 DSM 任务计划中直接配置 `/bin/sh '实际项目目录/deploy/watchdog.sh'` 每两分钟执行，避免重复安装。脚本通过 Docker 获取映射端口，特殊网络环境可在任务里指定 `TK_PORT`。
 
-安装（NAS 上执行一次，之后开机钩子会自动补回 crontab）：
-
-```bash
-# 上传 deploy/watchdog.sh 后
-chmod +x /volume1/docker/tk/tk-selector/deploy/watchdog.sh
-/usr/local/bin/docker inspect tk-selector >/dev/null && echo OK
-# 开机钩子（DSM 重启后自动补回 watchdog + 公网自愈两条 crontab）
+```sh
+docker inspect -f '{{.HostConfig.RestartPolicy.Name}} {{.State.Status}}' tk-selector
 cp deploy/S99tk-crontab.sh /usr/local/etc/rc.d/S99tk-crontab.sh
 chmod +x /usr/local/etc/rc.d/S99tk-crontab.sh
 sh /usr/local/etc/rc.d/S99tk-crontab.sh
+grep -E 'watchdog.sh|update-public-base.sh' /etc/crontab
 ```
+
+首次安装后检查下一轮的日志心跳，后续每小时最多一条。人工维护前在项目根目录创建 `.maintenance` 文件，完成后移除。该标记会暂停看门狗和公网地址同步，Docker 自身重启策略仍生效。如果升级意外中断，先确认升级进程已结束并核对文件，再处理遗留的同名空目录。
 
 排障时先看两处日志：
 

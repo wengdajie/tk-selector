@@ -19,7 +19,7 @@
     }
   })();
 </script>
-<link rel="stylesheet" href="/css/app.css?v=1.23.5">
+<link rel="stylesheet" href="/css/app.css?v=1.24.0">
 </head>
 <body>
 
@@ -39,19 +39,31 @@
         </div>
       </div>
 
-      <h2 class="hero-title">每天的好素材，<br><span class="grad">一条都不漏。</span></h2>
-      <p class="hero-sub">拍摄投递 → 运营选片 → 打分下载 → 沉淀素材库。整条链路留痕，谁拿了哪条一目了然。</p>
-
-      <ul class="hero-list">
-        <li><span class="hl-ico i1"></span><div><b>自动入库</b><em>投递目录每 5 分钟扫描，指纹去重</em></div></li>
-        <li><span class="hl-ico i2"></span><div><b>评分与评论</b><em>星级打分、逐条点评，好素材不靠记忆</em></div></li>
-        <li><span class="hl-ico i3"></span><div><b>下载留痕</b><em>谁、何时、拿了哪几条，全部记账</em></div></li>
-      </ul>
-
-      <div class="hero-foot">
-        <span class="dot-live"></span>
-        <span>内网部署 · 数据不出本地 NAS</span>
-      </div>
+      <h2 class="hero-title">从拍摄到交付，<br><span class="grad">选好每一帧。</span></h2>
+      <p class="hero-sub">集中管理团队素材，协作评片，追踪每一次交付。</p>
+      <svg class="film-strip" viewBox="0 0 492 158" aria-hidden="true">
+        <defs>
+          <linearGradient id="sky" x2="1" y2="1">
+            <stop stop-color="#242e68"/><stop offset=".46" stop-color="#8179e3"/>
+            <stop offset=".8" stop-color="#f99a86"/><stop offset="1" stop-color="#ffc686"/>
+          </linearGradient>
+          <clipPath id="frames">
+            <rect y="20" width="158" height="100" rx="8"/>
+            <rect x="167" y="20" width="158" height="100" rx="8"/>
+            <rect x="334" y="20" width="158" height="100" rx="8"/>
+          </clipPath>
+        </defs>
+        <g clip-path="url(#frames)">
+          <path fill="url(#sky)" d="M0 20h492v100H0z"/>
+          <circle cx="380" cy="67" r="21" fill="#ffebbc"/>
+          <path fill="#444588" opacity=".62" d="M0 61Q56 34 124 78T245 73T361 87T492 51V120H0"/>
+          <path fill="#272d60" d="M0 99Q56 40 128 89T280 90T402 95L492 67V120H0"/>
+          <path fill="#131a38" d="M0 78Q95 139 197 99T344 99T492 89V120H0"/>
+        </g>
+        <path d="M0 137H492" stroke="currentColor" opacity=".28" stroke-width="7" stroke-dasharray="1 7"/>
+        <path d="M247 11V144" stroke="var(--brand)" stroke-width="2"/>
+        <path d="M241 5H253V12L247 18L241 12Z" fill="var(--brand)"/>
+      </svg>
     </section>
 
     <section class="auth-card">
@@ -73,7 +85,7 @@
         </label>
         <p class="form-err" id="loginErr" hidden></p>
         <button class="btn btn-primary btn-lg btn-block" type="submit" id="loginBtn">进入工作台</button>
-        <p class="auth-note" style="text-align:left">首次使用请用部署时设定的管理员账号登录；账号或密码遗忘，请联系部署负责人重置。</p>
+        <p class="auth-note" style="text-align:left">忘记密码？请联系团队管理员重置。</p>
       </form>
 
       <!-- 注册 -->
@@ -188,12 +200,12 @@
     <header class="top">
       <div class="top-l">
         <h2 id="viewTitle">工作仪表盘</h2>
-        <p id="viewSub">团队今天干了什么，数据说话</p>
+        <p id="viewSub">团队产出与素材表现</p>
       </div>
       <div class="top-r">
         <div class="search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-          <input id="searchInput" type="search" placeholder="搜索标题、标签、文件名">
+          <input id="searchInput" aria-label="搜索素材" type="search" placeholder="搜索标题、标签、文件名">
         </div>
         <button id="themeBtn" class="theme-btn" title="切换亮色 / 深色"></button>
         <button id="uploadBtn" class="btn btn-primary"><span class="plus">+</span>上传视频</button>
@@ -244,6 +256,6 @@
 <div id="uploader" class="modal" hidden></div>
 <div id="toast" class="toast"></div>
 
-<script type="module" src="/js/app.js?v=1.23.5"></script>
+<script type="module" src="/js/app.js?v=1.24.0"></script>
 </body>
 </html>

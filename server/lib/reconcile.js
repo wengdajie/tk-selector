@@ -12,7 +12,7 @@ const ROOT = path.resolve(config.mediaDir);
 
 function reconcileMedia() {
   const report = { checked: 0, fixed: 0, missing: [], orphans: [] };
-  const videos = db.prepare('SELECT id, space, file_path, shoot_date, size FROM videos').all();
+  const videos = db.prepare('SELECT id, space, file_path, shoot_date, size, qc_status FROM videos').all();
   const known = new Set();
 
   for (const v of videos) {
@@ -36,8 +36,15 @@ function reconcileMedia() {
     }
     if (candidates.length === 1) {
       const c = candidates[0];
-      db.prepare('UPDATE videos SET space=?, file_path=?, qc_status=? WHERE id=?')
-        .run(c.space, c.rel, c.space === 'library' ? 'skipped' : v.qc_status, v.id);
+      try {
+        const dailyStatus = v.qc_status === 'skipped' ? 'pending' : v.qc_status;
+        db.prepare('UPDATE videos SET space=?, file_path=?, qc_status=? WHERE id=?')
+          .run(c.space, c.rel, c.space === 'library' ? 'skipped' : dailyStatus, v.id);
+      } catch (err) {
+        console.warn('[reconcile] 修复失败', v.id, err.message);
+        report.missing.push(v.id);
+        continue;
+      }
       report.fixed++;
       console.warn(`[reconcile] 已修复 ${v.id}: ${rel} -> ${c.rel}`);
     } else {

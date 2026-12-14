@@ -1,3 +1,4 @@
+import { fetch } from './session-fetch.mjs';
 /**
  * AI 脚本拆解 端到端验证
  * 起一个假的 OpenAI 兼容中转站 + 真服务 + 真 ffmpeg 抽帧，全链路跑一遍。

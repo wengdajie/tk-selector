@@ -1,7 +1,7 @@
 services:
   tk-selector:
     build: .
-    image: tk-selector:1.23.5
+    image: tk-selector:1.24.0
     container_name: tk-selector
     restart: unless-stopped
     ports:
@@ -16,6 +16,7 @@ services:
         max-file: "3"
     environment:
       TZ: Asia/Shanghai
+      MEDIA_CONCURRENCY: "1"
       NODE_OPTIONS: --max-old-space-size=384   # Node 堆上限，防内存被缓存数据慢慢吃穿
       FFMPEG_NICE: "10"                        # ffmpeg 子进程降优先级，DSM 界面不被卡
       FFMPEG_THREADS: "1"                      # 转码单线程；双核 NAS 上留一核给系统

@@ -5,10 +5,20 @@ services:
     image: ghcr.io/wengdajie/tk-selector:latest
     container_name: tk-selector
     restart: unless-stopped
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "8899:8080"
     environment:
       TZ: Asia/Shanghai
+      MEDIA_CONCURRENCY: "1"
+      NODE_OPTIONS: --max-old-space-size=384
+      FFMPEG_NICE: "10"
+      FFMPEG_THREADS: "1"
       # 群晖：控制面板 → 用户 → 你的账号 → 查看 UID/GID（首个用户通常是 1026/100）
       PUID: "1026"
       PGID: "100"

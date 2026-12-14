@@ -14,7 +14,7 @@ const W = 9;
 const H = 8;
 
 function grabFrame(file, atSec, timeout = 30_000) {
-  return new Promise((resolve, reject) => {
+  return ffspawn.withSlot(() => new Promise((resolve, reject) => {
     const { file: bin, args } = ffspawn.ffmpegCmd(
       [
         '-hide_banner', '-loglevel', 'error', '-nostdin',
@@ -37,7 +37,7 @@ function grabFrame(file, atSec, timeout = 30_000) {
         resolve(stdout);
       },
     );
-  });
+  }));
 }
 
 function dhashFromGray(buf) {

@@ -42,11 +42,18 @@ export function starIcon(size = 12, on = false) {
   return icon('star', size, on);
 }
 
+function thumbnail(v) {
+  const fallback = () => el('div', { class: 'ph', title: '暂无预览' }, icon('video', 26));
+  if (!v.thumb_path) return fallback();
+  return el('img', {
+    src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async',
+    onerror: e => e.currentTarget.replaceWith(fallback()),
+  });
+}
+
 export function thumb(v, cls = '') {
   return el('div', { class: 'card-thumb ' + cls },
-    v.thumb_path
-      ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' })
-      : el('div', { class: 'ph' }, '▷'),
+    thumbnail(v),
     el('div', { class: 'thumb-time' }, fmtDuration(v.duration)),
     el('div', { class: 'thumb-play' }, el('i', {}, '▶')),
   );
@@ -115,9 +122,7 @@ export function videoCard(v, { selected = false, onToggle, onOpen, onRate }) {
 
   card.append(
     el('div', { class: 'card-thumb' },
-      v.thumb_path
-        ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' })
-        : el('div', { class: 'ph' }, '▷'),
+      thumbnail(v),
       el('div', { class: 'thumb-time' }, fmtDuration(v.duration)),
       el('div', { class: 'thumb-play' }, el('i', {}, '▶')),
       cb,
@@ -163,9 +168,7 @@ export function videoRow(v, { selected = false, onToggle, onOpen }) {
       onclick: e => { e.stopPropagation(); onToggle?.(v); },
     }),
     el('div', { class: 'list-thumb' },
-      v.thumb_path
-        ? el('img', { src: mediaUrl(`/api/videos/${v.id}/thumb`), alt: '', loading: 'lazy', decoding: 'async' })
-        : el('div', { class: 'ph' }, '▷'),
+      thumbnail(v),
     ),
     el('div', { style: { minWidth: 0 } },
       el('div', { class: 'list-title' }, v.title || v.orig_name),

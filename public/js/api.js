@@ -22,11 +22,14 @@ export async function api(path, opts = {}) {
   }
   let res;
   try {
-    res = await fetch('/api' + path, { method: opts.method || 'GET', headers, body });
-  } catch {
+    const method = opts.method || 'GET';
+    const signal = opts.signal || AbortSignal.timeout?.(opts.timeout || (method === 'GET' ? 45000 : 360000));
+    res = await fetch('/api' + path, { method, headers, body, signal });
+  } catch (err) {
+    if (err.name === 'TimeoutError') throw new Error('请求超时，请刷新查看最新状态');
     throw new Error('网络连接失败，请检查服务是否在运行');
   }
-  if (res.status === 401 && path !== '/login') {
+  if (res.status === 401 && path !== '/login' && !path.endsWith('/password')) {
     onUnauthorized?.();
     throw new Error('登录已失效，请重新登录');
   }
@@ -38,6 +41,7 @@ export async function api(path, opts = {}) {
 
 /** 媒体地址：<video>/<img> 无法带 header，用 query 传身份 */
 export function mediaUrl(path, extra = '') {
+  if (!path.startsWith('/api/')) return path;
   const sep = path.includes('?') ? '&' : '?';
   // 优先签名 token（24h 过期、可吊销）；老会话没有 token 时退回 uid（服务端会拒绝）
   const idPart = user?.mediaToken

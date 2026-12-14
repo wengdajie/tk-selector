@@ -8,7 +8,7 @@ const { uuid, ymd } = require('./lib/util');
 fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
 fs.mkdirSync(config.mediaDir, { recursive: true });
 
-const db = new Database(config.dbPath);
+const db = new Database(config.dbPath, { timeout: 750 });
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');
 db.pragma('foreign_keys = ON');
@@ -221,6 +221,12 @@ for (const [table, col, sql] of migrations) {
   }
 }
 
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_proxy_pending ON videos(created_at) WHERE proxy_state='pending';
+  CREATE INDEX IF NOT EXISTS idx_qc_pending ON videos(created_at) WHERE qc_status='pending' AND space='daily';
+  CREATE INDEX IF NOT EXISTS idx_phash_duration ON videos(duration) WHERE phash IS NOT NULL AND phash <> '';
+`);
+
 // ---- v1.9.0：素材库不再参与投放体检（存量排队项标记为 skipped，幂等）----
 {
   const libSkipped = db.prepare("UPDATE videos SET qc_status='skipped' WHERE space='library' AND qc_status='pending'").run();
@@ -240,7 +246,7 @@ function ensureAdmin() {
     db.prepare(`INSERT INTO users (id,name,role,color,active,created_at,password_hash)
                 VALUES (?,?,?,?,1,?,?)`)
       .run(uuid(), config.adminName, 'admin', '#FE2C55', now, hashPassword(config.adminPassword));
-    console.log(`[db] 已创建内置管理员 → ${config.adminName} / ${config.adminPassword}`);
+    console.log(`[db] 已创建内置管理员 → ${config.adminName}`);
     return;
   }
 
@@ -248,7 +254,7 @@ function ensureAdmin() {
   if (!admin.password_hash) {
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?')
       .run(hashPassword(config.adminPassword), admin.id);
-    console.log(`[db] 管理员「${admin.name}」已设置默认密码 ${config.adminPassword}`);
+    console.log(`[db] 管理员「${admin.name}」已设置初始密码`);
   }
 }
 

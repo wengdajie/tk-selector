@@ -1,6 +1,9 @@
+import { fetch } from './session-fetch.mjs';
 import fs from 'node:fs';
 const BASE = process.argv[2] || 'http://127.0.0.1:8081';
-const T = 'C:/Users/HUATE/AppData/Local/Temp/';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const T = process.env.QC_SAMPLE_DIR || tmpdir();
 let pass = 0, fail = 0;
 const ok = (c, label, extra = '') => { c ? (pass++, console.log(`  OK   ${label}`)) : (fail++, console.log(`  FAIL ${label} ${extra}`)); };
 const call = async (p, { method = 'GET', body, uid } = {}) => {
@@ -13,7 +16,7 @@ const call = async (p, { method = 'GET', body, uid } = {}) => {
 };
 const upload = async (file, title, uid, date) => {
   const fd = new FormData();
-  fd.append('files', new Blob([fs.readFileSync(T + file)], { type: 'video/mp4' }), file);
+  fd.append('files', new Blob([fs.readFileSync(join(T, file))], { type: 'video/mp4' }), file);
   fd.append('space', 'daily');
   fd.append('shootDate', date || new Date().toISOString().slice(0, 10));
   fd.append('title', title);
@@ -57,7 +60,7 @@ ok(bad.data.items?.some(v => v.id === C.id), '按体检异常筛选命中', Stri
 const sim = await call('/videos?similar=1', { uid });
 ok(sim.data.items?.some(v => v.id === idB), '疑似重复筛选命中');
 
-const csv = await fetch(`${BASE}/api/export.csv?uid=${uid}`);
+const csv = await fetch(`${BASE}/api/export.csv?t=${encodeURIComponent(login.data.mediaToken)}`);
 const text = await csv.text();
 ok(csv.status === 200 && text.includes('体检分'), 'CSV 清单可导出');
 ok(text.split('\r\n').length >= 4, 'CSV 行数正确', String(text.split('\r\n').length));

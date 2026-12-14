@@ -7,7 +7,7 @@ set -e
 
 SRC="${SRC:-http://192.168.1.19:8899}"
 PORT="${PORT:-88}"
-PKG="${PKG:-tk-selector-1.1.0.tar.gz}"
+PKG="${PKG:-tk-selector-1.24.0.tar.gz}"
 DIR="${DIR:-/volume1/docker/tk-selector}"
 WATCH="${WATCH:-/volume1/拍摄投递}"
 LOG=/tmp/tk-selector-install.log
@@ -43,18 +43,28 @@ say "      $(ls "$DIR" | tr '\n' ' ')"
 # 3. 配置
 say "[3/5] 写入 compose 配置 ..."
 mkdir -p "$WATCH" "$DIR/data"
-chmod 777 "$DIR/data"
+chown "$PUID:$PGID" "$DIR/data" && chmod 750 "$DIR/data"
 cat > "$DIR/docker-compose.yml" <<EOF
 services:
   tk-selector:
     build: .
-    image: tk-selector:1.1
+    image: tk-selector:1.24.0
     container_name: tk-selector
     restart: unless-stopped
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "$PORT:8080"
     environment:
       TZ: Asia/Shanghai
+      MEDIA_CONCURRENCY: "1"
+      NODE_OPTIONS: --max-old-space-size=384
+      FFMPEG_NICE: "10"
+      FFMPEG_THREADS: "1"
       PUID: "$PUID"
       PGID: "$PGID"
       SCAN_DIR: /watch

@@ -1,4 +1,5 @@
 'use strict';
+const asyncRoute = require('../lib/asyncRoute');
 /**
  * AI 视频：参考素材上传 + 任务（单条队列）+ 设置
  *   POST /api/aivideo/upload?kind=image|video|audio   上传首帧/尾帧/参考素材
@@ -13,6 +14,7 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const ffspawn = require('../lib/ffspawn');
 const { execFile } = require('child_process');
 const multer = require('multer');
 const db = require('../db');
@@ -64,7 +66,7 @@ const mimeOf = ext => ({
 }[ext] || 'application/octet-stream');
 
 /* ---------------- 参考素材 ---------------- */
-r.post('/aivideo/upload', requireUser, upload.single('file'), async (req, res) => {
+r.post('/aivideo/upload', requireUser, upload.single('file'), asyncRoute(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: '没有收到文件' });
   const kind = String(req.query.kind || '');
   const cap = KINDS[kind];
@@ -93,7 +95,7 @@ r.post('/aivideo/upload', requireUser, upload.single('file'), async (req, res) =
   }
 
   res.json({ ok: true, kind, name, size: req.file.size, url: `/api/aivideo/refs/${encodeURIComponent(name)}` });
-});
+}));
 
 r.get('/aivideo/refs/:name', requireUser, (req, res) => {
   const safe = path.basename(String(req.params.name || ''));
@@ -159,13 +161,15 @@ async function firstFrameOf(video) {
 
 /** 截取前 N 秒（-c copy 不重编码，秒级以内完成） */
 function ffmpegClip(srcAbs, outAbs, seconds) {
-  return new Promise(resolve => {
-    execFile('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-t', String(seconds), '-i', srcAbs, '-c', 'copy', outAbs],
-    { timeout: 60000 }, err => {
-      resolve(!err && fs.existsSync(outAbs) && fs.statSync(outAbs).size > 0);
-    });
-  });
+  return ffspawn.withSlot(() => new Promise(resolve => {
+    const { file, args } = ffspawn.ffmpegCmd(['-y', '-hide_banner', '-loglevel', 'error', '-nostdin',
+      '-t', String(seconds), '-i', srcAbs, '-c', 'copy', outAbs], { withThreads: false });
+    execFile(file, args,
+      { timeout: 60000, windowsHide: true }, err => {
+        if (err) return resolve(false);
+        fs.stat(outAbs, (error, stat) => resolve(!error && stat.size > 0));
+      });
+  }));
 }
 
 /**
@@ -220,7 +224,7 @@ r.post('/aivideo/prefill', requireUser, (req, res) => {
 });
 
 /** 预填第二步：抽首帧 + 准备参考视频（可以慢，前端已有占位） */
-r.post('/aivideo/prefill/media', requireUser, async (req, res) => {
+r.post('/aivideo/prefill/media', requireUser, asyncRoute(async (req, res) => {
   const b = req.body || {};
   const ctx = prefillContext(b);
   if (ctx.error) return res.status(ctx.status).json({ error: ctx.error });
@@ -236,15 +240,15 @@ r.post('/aivideo/prefill/media', requireUser, async (req, res) => {
     refVideosOf(ctx.video, b.includeVideo, maxSec),
   ]);
   res.json({ ok: true, firstFrame, refVideos: refs.list, videoNote: refs.note });
-});
+}));
 
 /** 异步补首帧（前端跳转后再调） */
 /** 只补首帧（兼容旧调用；新前端用 /prefill/media 一次拿全） */
-r.post('/aivideo/prefill/frame', requireUser, async (req, res) => {
+r.post('/aivideo/prefill/frame', requireUser, asyncRoute(async (req, res) => {
   const ctx = prefillContext(req.body || {});
   if (ctx.error) return res.status(ctx.status).json({ error: ctx.error });
   res.json({ ok: true, firstFrame: await firstFrameOf(ctx.video) });
-});
+}));
 
 /* ---------------- 任务 ---------------- */
 function normRefs(v, kind, capOverride) {
@@ -278,7 +282,7 @@ function normRefs(v, kind, capOverride) {
   return out;
 }
 
-r.post('/aivideo/jobs', requireUser, async (req, res) => {
+r.post('/aivideo/jobs', requireUser, asyncRoute(async (req, res) => {
   const b = req.body || {};
   const model = String(b.model || settings.getAiVideo().defaultModel);
   const meta = aivideo.MODELS[model];
@@ -354,7 +358,7 @@ r.post('/aivideo/jobs', requireUser, async (req, res) => {
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
   }
-});
+}));
 
 r.get('/aivideo/jobs', requireUser, (req, res) => {
   res.json({ items: aivideo.list(Number(req.query.limit) || 30), queue: aivideo.snapshot() });
@@ -402,7 +406,7 @@ r.get('/aivideo/jobs/:id/file', requireUser, (req, res) => {
   res.sendFile(abs);
 });
 
-r.get('/aivideo/jobs/:id/cover', requireUser, async (req, res) => {
+r.get('/aivideo/jobs/:id/cover', requireUser, asyncRoute(async (req, res) => {
   const row = db.prepare('SELECT * FROM ai_video_jobs WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: '任务不存在' });
   let abs = aivideo.jobFileAbs(row.cover_path);
@@ -426,7 +430,7 @@ r.get('/aivideo/jobs/:id/cover', requireUser, async (req, res) => {
   res.setHeader('Content-Type', 'image/jpeg');
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.sendFile(abs);
-});
+}));
 
 /* ---------------- 设置 ---------------- */
 const mask = key => (key ? `${key.slice(0, 6)}••••${key.slice(-4)}` : '');
@@ -471,7 +475,7 @@ r.put('/settings/aivideo', requireUser, requireAdmin, (req, res) => {
   res.json({ ok: true, saved: Object.keys(out), enabled: cfg.enabled, baseUrl: cfg.baseUrl, apiKeyMasked: mask(cfg.apiKey), hasKey: !!cfg.apiKey, defaultModel: cfg.defaultModel });
 });
 
-r.post('/settings/aivideo/test', requireUser, requireAdmin, async (req, res) => {
+r.post('/settings/aivideo/test', requireUser, requireAdmin, asyncRoute(async (req, res) => {
   const cfg = settings.getAiVideo();
   if (!cfg.apiKey) return res.json({ ok: false, reason: '还没有填 API Key' });
   const ctrl = new AbortController();
@@ -489,6 +493,6 @@ r.post('/settings/aivideo/test', requireUser, requireAdmin, async (req, res) => 
   } catch (e) {
     res.json({ ok: false, reason: e?.name === 'AbortError' ? '连接超时（15s）' : (e.message || '无法连接') });
   } finally { clearTimeout(timer); }
-});
+}));
 
 module.exports = r;

@@ -144,13 +144,23 @@ const step = (name, ok, detail = '') => {
   const compose = `services:
   tk-selector:
     build: .
-    image: tk-selector:1.1
+    image: tk-selector:1.24.0
     container_name: tk-selector
     restart: unless-stopped
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${APP_PORT}:8080"
     environment:
       TZ: Asia/Shanghai
+      MEDIA_CONCURRENCY: "1"
+      NODE_OPTIONS: --max-old-space-size=384
+      FFMPEG_NICE: "10"
+      FFMPEG_THREADS: "1"
       PUID: "${uid}"
       PGID: "100"
       SCAN_DIR: /watch

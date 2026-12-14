@@ -5,6 +5,7 @@ const config = require('../config');
 const { uuid } = require('../lib/util');
 const { hashPassword, verifyPassword } = require('../lib/password');
 const { requireUser, requireAdmin, checkCode } = require('../middleware');
+const session = require('../lib/session');
 const mediaauth = require('../lib/mediaauth');
 
 const r = express.Router();
@@ -49,9 +50,10 @@ r.post('/users', (req, res) => {
   const wantAdmin = req.body?.role === 'admin';
   if (wantAdmin) {
     // 仅管理员可以创建管理员
-    const requester = db.prepare('SELECT role FROM users WHERE id = ?').get(
-      req.get('x-user-id') || req.query.uid || ''
-    );
+    const id = session.current(req);
+    const requester = id && id === req.get('x-user-id')
+      ? db.prepare('SELECT role FROM users WHERE active=1 AND id=?').get(id)
+      : null;
     if (requester?.role !== 'admin') {
       return res.status(403).json({ error: '只有管理员可以创建管理员账号' });
     }
@@ -66,6 +68,10 @@ r.post('/users', (req, res) => {
     .run(id, name, role, color, Date.now(), hashPassword(password));
 
   const user = db.prepare(`SELECT ${PUBLIC_FIELDS} FROM users WHERE id = ?`).get(id);
+  if (!req.get('x-user-id')) {
+    session.issue(req, res, id);
+    return res.status(201).json({ user, mediaToken: mediaauth.issue(id) });
+  }
   res.status(201).json({ user });
 });
 
@@ -114,9 +120,12 @@ r.post('/login', (req, res) => {
     return res.status(401).json({ error: '密码不正确' });
   }
   loginFails.delete(key);
+  session.issue(req, res, u.id);
   const user = db.prepare(`SELECT ${PUBLIC_FIELDS} FROM users WHERE id = ?`).get(u.id);
   res.json({ user, mediaToken: mediaauth.issue(user.id) });
 });
+
+r.post('/logout', requireUser, session.logout);
 
 /** 改密码：本人需提供当前密码；管理员可直接重置任意成员 */
 r.post('/users/:id/password', requireUser, (req, res) => {
@@ -136,7 +145,12 @@ r.post('/users/:id/password', requireUser, (req, res) => {
   const next = String(req.body?.newPassword || '');
   if (next.length < MIN_PASSWORD) return res.status(400).json({ error: `新密码至少 ${MIN_PASSWORD} 位` });
 
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(next), u.id);
+  const hashed = hashPassword(next);
+  db.transaction(() => {
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashed, u.id);
+    session.revoke(u.id);
+    if (isSelf) session.issue(req, res, u.id);
+  })();
   res.json({ ok: true, hasPassword: true });
 });
 
@@ -172,6 +186,7 @@ r.delete('/users/:id', requireUser, requireAdmin, (req, res) => {
     const admins = db.prepare("SELECT COUNT(*) c FROM users WHERE role='admin' AND active=1").get().c;
     if (admins <= 1) return res.status(400).json({ error: '至少保留一位管理员' });
   }
+  session.revoke(u.id);
   db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(u.id);
   res.json({ ok: true });
 });

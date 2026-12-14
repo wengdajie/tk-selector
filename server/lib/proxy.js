@@ -20,7 +20,7 @@
  */
 const path = require('path');
 const fs = require('fs');
-const { spawn, execFileSync } = require('child_process');
+const execFile = require('util').promisify(require('child_process').execFile);
 const db = require('../db');
 const config = require('../config');
 const ffspawn = require('./ffspawn');
@@ -43,9 +43,9 @@ const setState = (id, st) => db.prepare('UPDATE videos SET proxy_state = ? WHERE
 const pendingCount = () => db.prepare("SELECT COUNT(*) c FROM videos WHERE proxy_state = 'pending'").get().c;
 
 /** HDR 源（HLG / PQ）需要先 tonemap 到 BT.709 SDR，否则播放版会发灰过曝 */
-const isHdr = v => {
+const isHdr = async v => {
   try {
-    const out = execFileSync('ffprobe', [
+    const { stdout: out } = await execFile(config.ffprobePath, [
       '-v', 'error', '-select_streams', 'v:0',
       '-show_entries', 'stream=color_transfer',
       '-of', 'json', path.join(config.mediaDir, v.file_path),
@@ -57,19 +57,19 @@ const isHdr = v => {
   }
 };
 
-function videoFilter(v) {
+async function videoFilter(v) {
   const base = 'scale=-2:min(1280\\,ih)';
-  if (!isHdr(v)) return base;
+  if (!(await isHdr(v))) return base;
   // HDR（BT.2020/HLG/PQ）→ SDR（BT.709）
   return 'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
     + 'tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,' + base;
 }
 
-const ffmpegArgs = (v, src, out) => [
+const ffmpegArgs = async (v, src, out) => [
   '-hide_banner', '-loglevel', 'error', '-y', '-nostdin',
   '-i', src,
   '-map', '0:v:0', '-map', '0:a:0?',
-  '-vf', videoFilter(v),
+  '-vf', await videoFilter(v),
   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
   '-maxrate', '2500k', '-bufsize', '5000k',
   '-profile:v', 'high', '-level', '4.0', '-pix_fmt', 'yuv420p',
@@ -99,84 +99,53 @@ const notifyWaiters = id => {
   for (const fn of set) { try { fn(); } catch { /* ignore */ } }
 };
 
-function runOne(id) {
-  return new Promise(resolve => {
-    const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
-    if (!v) return resolve({ ok: false, error: '素材不存在' });
-    if (!needsProxy(v)) { setState(id, 'skipped'); return resolve({ ok: true, skipped: true }); }
-    if (isReady(id)) { setState(id, 'done'); return resolve({ ok: true, cached: true }); }
+const enabled = process.env.PROXY_ENABLED !== '0';
 
-    const src = path.join(config.mediaDir, v.file_path);
-    if (!fs.existsSync(src)) { setState(id, 'failed'); return resolve({ ok: false, error: '源文件不存在' }); }
-
-    const out = proxyFile(id);
-    const tmpOut = out + '.tmp.mp4';
-    setState(id, 'running');
-    const started = Date.now();
-    let settled = false;
-    const done = r => { if (!settled) { settled = true; resolve(r); } };
-
-    // nice + 线程上限：转码是最重的负载，低配 NAS 上不能吃满整机
-    const ffCmd = ffspawn.ffmpegCmd(ffmpegArgs(v, src, tmpOut));
-    const ff = spawn(ffCmd.file, ffCmd.args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    // 硬超时：坏文件 / 超长文件不再永久占用串行队列
-    const killer = setTimeout(() => {
-      try { ff.kill('SIGKILL'); } catch { /* ignore */ }
-      state.lastError = `转码超时（${Math.round(TIMEOUT_MS / 1000)}s）`;
-      console.warn(`[proxy] 超时终止 ${id}`);
-    }, TIMEOUT_MS);
-
-    let errBuf = '';
-    ff.stderr.on('data', d => { errBuf += d.toString(); if (errBuf.length > 4000) errBuf = errBuf.slice(-2000); });
-    ff.on('error', e => {
-      clearTimeout(killer);
-      try { fs.rmSync(tmpOut, { force: true }); } catch { /* ignore */ }
-      setState(id, 'failed');
-      state.failed++;
-      state.lastError = e.message;
-      done({ ok: false, error: e.message });
+async function runOne(id) {
+  const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
+  if (!v) return;
+  if (!needsProxy(v)) return setState(id, 'skipped');
+  if (isReady(id)) return setState(id, 'done');
+  const src = path.join(config.mediaDir, v.file_path);
+  const out = proxyFile(id);
+  const tmp = out + '.tmp.mp4';
+  setState(id, 'running');
+  try {
+    await fs.promises.access(src);
+    const cmd = ffspawn.ffmpegCmd(await ffmpegArgs(v, src, tmp));
+    await execFile(cmd.file, cmd.args, {
+      timeout: TIMEOUT_MS, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1024 * 1024,
     });
-    ff.on('close', code => {
-      clearTimeout(killer);
-      if (code === 0 && fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 4096) {
-        try {
-          fs.renameSync(tmpOut, out);
-        } catch (e) {
-          try { fs.rmSync(tmpOut, { force: true }); } catch { /* ignore */ }
-          setState(id, 'failed');
-          state.failed++;
-          return done({ ok: false, error: e.message });
-        }
-        setState(id, 'done');
-        state.done++;
-        state.lastAt = Date.now();
-        console.log(`[proxy] ${id} 播放版就绪（${Math.round((Date.now() - started) / 1000)}s）`);
-        done({ ok: true, path: out });
-      } else {
-        try { fs.rmSync(tmpOut, { force: true }); } catch { /* ignore */ }
-        setState(id, 'failed');
-        state.failed++;
-        state.lastError = errBuf.trim().split('\n').pop() || `ffmpeg 退出码 ${code}`;
-        console.warn(`[proxy] 转码失败 ${id}: ${state.lastError}`);
-        done({ ok: false, error: state.lastError });
-      }
-    });
-  });
+    if ((await fs.promises.stat(tmp)).size <= 4096) throw new Error('播放版文件过小');
+    if (!db.prepare('SELECT 1 FROM videos WHERE id=?').get(id)) return;
+    fs.renameSync(tmp, out);
+    setState(id, 'done');
+    state.done++;
+    state.lastAt = Date.now();
+    state.lastError = null;
+  } catch (e) {
+    state.failed++;
+    state.lastError = e.killed ? '转码超时' : String(e.stderr || e.message).trim().slice(-300);
+    console.warn('[proxy] 转码失败', id, state.lastError);
+    setState(id, 'failed');
+  } finally {
+    await fs.promises.rm(tmp, { force: true }).catch(e => console.warn('[proxy] 清理失败', e.message));
+  }
 }
 
 let ticking = false;
 async function tick() {
-  if (ticking) return;
+  if (!enabled || ticking) return;
   ticking = true;
   try {
     for (;;) {
       const v = db.prepare(
-        "SELECT * FROM videos WHERE proxy_state = 'pending' ORDER BY created_at DESC LIMIT 1"
+        "SELECT * FROM videos WHERE proxy_state = 'pending' ORDER BY created_at ASC LIMIT 1"
       ).get();
       if (!v) break;
       running.add(v.id);
       state.running = true;
-      try { await runOne(v.id); } finally {
+      try { await ffspawn.withSlot(() => runOne(v.id)); } finally {
         running.delete(v.id);
         notifyWaiters(v.id);
       }
@@ -192,29 +161,29 @@ async function tick() {
  * 入队（幂等）。maxWaitMs > 0 时最多等这么久看能否转完。
  */
 function queue(id, { maxWaitMs = 0, force = false } = {}) {
+  if (!enabled) return Promise.resolve({ ok: false, disabled: true });
   const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
   if (!v) return Promise.resolve({ ok: false, error: '素材不存在' });
   if (isReady(id)) return Promise.resolve({ ok: true, cached: true });
   if (!needsProxy(v)) { setState(id, 'skipped'); return Promise.resolve({ ok: true, skipped: true }); }
-  // done/skipped 但文件不在了（被清理 / 备份恢复漏了）→ 重新排队，否则永远等不到
-  if (!v.proxy_state || v.proxy_state === 'failed' || v.proxy_state === 'done' || v.proxy_state === 'skipped') {
+  if (!running.has(id) && v.proxy_state !== 'pending') {
+    if (!force && pendingCount() >= MAX_QUEUE) {
+      wake();
+      return Promise.resolve({ ok: false, busy: true, error: '转码队列已满，先用原片播放' });
+    }
     setState(id, 'pending');
   }
-  if (!force && pendingCount() > MAX_QUEUE) {
-    return Promise.resolve({ ok: false, busy: true, error: '转码队列已满，先用原片播放' });
-  }
-  tick().catch(() => {});
+  wake();
 
   if (!maxWaitMs) return Promise.resolve({ ok: true, queued: true });
   return new Promise(resolve => {
     const set = waiting.get(id) || new Set();
     let finished = false;
-    const finish = r => { if (!finished) { finished = true; resolve(r); } };
+    const finish = r => { if (!finished) { finished = true; clearTimeout(timer); resolve(r); } };
     const waiter = () => finish({ ok: isReady(id), timedOut: !isReady(id) });
     set.add(waiter);
     waiting.set(id, set);
-    tick().catch(() => {});
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       const cur = waiting.get(id);
       if (cur) { cur.delete(waiter); if (!cur.size) waiting.delete(id); }
       finish({ ok: isReady(id), timedOut: true });
@@ -251,7 +220,29 @@ function recoverStale() {
   if (r.changes) console.log(`[proxy] 复位 ${r.changes} 条中断的转码任务`);
 }
 
+function wake() {
+  tick().catch(e => {
+    state.lastError = e.message;
+    console.warn('[proxy] 队列异常', e.message);
+  });
+}
+
+function start() {
+  if (!enabled) return;
+  try { gc(); } catch (e) { console.warn('[proxy] 清理失败', e.message); }
+  const resume = () => {
+    if (ticking) return;
+    try {
+      recoverStale();
+      wake();
+    } catch (err) { console.warn('[proxy] 复位失败', err.message); }
+  };
+  setInterval(resume, 30000).unref();
+  resume();
+}
+
 module.exports = {
+  start, enabled,
   queue, tick, isReady, needsProxy, proxyFile, state,
   recoverStale, gc, dropOne, proxyDir, TIMEOUT_MS,
 };

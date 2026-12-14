@@ -1,5 +1,7 @@
 'use strict';
 const fs = require('fs');
+const { pipeline } = require('stream/promises');
+const { createHash } = require('crypto');
 const path = require('path');
 const db = require('../db');
 const config = require('../config');
@@ -21,15 +23,19 @@ async function copyAcross(src, dest) {
     await fs.promises.copyFile(src, dest);
   } catch (e) {
     if (e.code !== 'EXDEV') throw e;
-    await new Promise((res, rej) => {
-      const rs = fs.createReadStream(src);
-      const ws = fs.createWriteStream(dest);
-      rs.on('error', rej);
-      ws.on('error', rej);
-      ws.on('finish', res);
-      rs.pipe(ws);
-    });
+    await pipeline(fs.createReadStream(src), fs.createWriteStream(dest));
   }
+}
+
+async function fullHash(file) {
+  const hash = createHash('sha256');
+  for await (const block of fs.createReadStream(file)) hash.update(block);
+  return hash.digest('hex');
+}
+
+async function unchanged(file, initial) {
+  const current = await fs.promises.stat(file);
+  return current.size === initial.size && current.mtimeMs === initial.mtimeMs && current.ino === initial.ino;
 }
 
 /**
@@ -53,10 +59,26 @@ async function ingest(opts) {
     const err = new Error('文件为空'); err.status = 400; throw err;
   }
 
-  const key = dedupeKey || (await media.fingerprint(srcPath));
-  const dup = db.prepare('SELECT * FROM videos WHERE dedupe_key = ?').get(key);
+  let key = dedupeKey || (await media.fingerprint(srcPath));
+  let dup = db.prepare('SELECT * FROM videos WHERE dedupe_key = ?').get(key);
+  if (dup && !dedupeKey) {
+    // 首尾指纹只用于筛选。不同中间内容不能被当作重复素材删除。
+    const previous = path.join(config.mediaDir, dup.file_path);
+    const hash = await fullHash(srcPath);
+    const priorHash = await fullHash(previous).catch(e => {
+      if (e.code === 'ENOENT') return null;
+      throw e;
+    });
+    if (hash !== priorHash) {
+      key = 'sha256:' + hash;
+      dup = db.prepare('SELECT * FROM videos WHERE dedupe_key = ?').get(key);
+    }
+  }
   if (dup) {
-    if (removeSource) { try { await fs.promises.unlink(srcPath); } catch { /* ignore */ } }
+    if (!(await unchanged(srcPath, stat))) throw new Error('文件仍在写入，等待下次扫描');
+    if (removeSource && fs.existsSync(path.join(config.mediaDir, dup.file_path))) {
+      await fs.promises.unlink(srcPath).catch(e => console.warn('[store] 重复源文件保留', e.message));
+    }
     return { video: dup, duplicate: true };
   }
 
@@ -67,15 +89,23 @@ async function ingest(opts) {
   const absFile = path.join(config.mediaDir, relFile);
 
   await fs.promises.mkdir(path.dirname(absFile), { recursive: true });
-  if (removeSource) {
+  // 投递目录的 move 必须在数据库提交之后才移除源文件。
+  if (source === 'upload' && removeSource) {
     try {
       await fs.promises.rename(srcPath, absFile);
-    } catch {
+    } catch (err) {
+      if (err.code !== 'EXDEV') throw err;
       await copyAcross(srcPath, absFile);
-      try { await fs.promises.unlink(srcPath); } catch { /* ignore */ }
+      await fs.promises.unlink(srcPath);
     }
   } else {
-    await copyAcross(srcPath, absFile);
+    try {
+      await copyAcross(srcPath, absFile);
+      if (!(await unchanged(srcPath, stat))) throw new Error('文件仍在写入，等待下次扫描');
+    } catch (err) {
+      await fs.promises.rm(absFile, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   const meta = await media.probe(absFile);
@@ -118,11 +148,19 @@ async function ingest(opts) {
   } catch (e) {
     // 并发下唯一索引冲突：删掉刚写入的副本，返回已有记录
     if (String(e.message).includes('UNIQUE')) {
-      try { await fs.promises.unlink(absFile); } catch { /* ignore */ }
       const exist = db.prepare('SELECT * FROM videos WHERE dedupe_key = ?').get(key);
-      if (exist) return { video: exist, duplicate: true };
+      if (exist && await fullHash(absFile) === await fullHash(path.join(config.mediaDir, exist.file_path))) {
+        await fs.promises.rm(absFile, { force: true });
+        await fs.promises.rm(thumbAbs, { force: true }).catch(() => {});
+        return { video: exist, duplicate: true };
+      }
     }
     throw e;
+  }
+  if (removeSource && source === 'scan') {
+    try {
+      if (await unchanged(srcPath, stat)) await fs.promises.unlink(srcPath);
+    } catch (e) { console.warn('[store] 已入库，保留源文件', e.message); }
   }
   const fresh = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
   // 入库即排队生成播放版（异步串行，不阻塞上传；下载仍走原片）

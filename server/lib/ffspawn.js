@@ -31,11 +31,29 @@ function encodeThreads() {
  */
 function ffmpegCmd(argv, { withThreads = true } = {}) {
   const args = [...argv];
-  const threads = withThreads ? encodeThreads() : 0;
-  if (threads > 0 && !args.includes('-threads')) args.push('-threads', String(threads));
+  const threads = encodeThreads();
+  if (threads && !args.includes('-threads')) {
+    // 输入与输出选项分别作用于解码和编码，文件名后的选项会被忽略。
+    args.unshift('-filter_threads', String(threads), '-threads', String(threads));
+    if (withThreads) args.splice(-1, 0, '-threads', String(threads));
+  }
   const nice = niceValue();
   if (nice !== null) return { file: 'nice', args: ['-n', String(nice), config.ffmpegPath, ...args] };
   return { file: config.ffmpegPath, args };
 }
 
-module.exports = { ffmpegCmd, encodeThreads, niceValue };
+// 所有媒体队列共用 FIFO。直接把释放的名额交给下一项，避免同时唤醒。
+const capacity = Math.min(8, Math.max(1, Math.floor(Number(process.env.MEDIA_CONCURRENCY) || 2)));
+let available = capacity;
+const waiting = [];
+async function withSlot(work) {
+  if (available) available--;
+  else await new Promise(resolve => waiting.push(resolve));
+  try { return await work(); }
+  finally {
+    if (waiting.length) waiting.shift()();
+    else available++;
+  }
+}
+
+module.exports = { withSlot, ffmpegCmd, encodeThreads, niceValue };

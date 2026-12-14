@@ -8,8 +8,10 @@ set -e
 # 群晖 SSH / 任务计划这类非交互 shell 的 PATH 里没有 /usr/local/bin，docker 会找不到
 PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
-C=tk-selector
-T=tk-tunnel
+C=${TK_NAME:-tk-selector}
+T=${TK_TUNNEL:-tk-tunnel}
+DIR=${TK_DIR:-$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)}
+[ ! -e "$DIR/.maintenance" ] || exit 0
 
 if ! docker inspect "$T" >/dev/null 2>&1; then
   echo "[x] 找不到容器 $T"
@@ -40,21 +42,11 @@ if ! curl -fsS -m 10 "$URL/healthz" >/dev/null 2>&1; then
   exit 1
 fi
 
-UID_=$(docker exec "$C" node -e "const D=require('/app/node_modules/better-sqlite3');const db=new D('/data/app.db',{readonly:true});console.log(db.prepare(\"SELECT id FROM users WHERE role='admin' AND active=1 LIMIT 1\").get().id)" | tr -d '\r')
-if [ -z "$UID_" ]; then echo "[x] 取管理员 id 失败"; exit 1; fi
-
-CUR=$(curl -s -m 10 http://127.0.0.1:8899/api/settings/notify -H "x-user-id: $UID_" | grep -o '"publicBase":"[^"]*"' | cut -d'"' -f4)
-if [ "$CUR" = "$URL" ]; then
-  echo "[ok] 公网地址未变化：$URL"
-  exit 0
-fi
-
-CODE=$(curl -s -m 10 -o /tmp/pb.out -w '%{http_code}' -X PUT http://127.0.0.1:8899/api/settings/notify \
-  -H "x-user-id: $UID_" -H 'content-type: application/json' \
-  -d "{\"notify_public_base\":\"$URL\"}")
-if [ "$CODE" = "200" ]; then
-  echo "[ok] 公网地址已同步：$URL"
-else
-  echo "[x] 更新失败 HTTP $CODE：$(head -c 200 /tmp/pb.out)"
-  exit 1
-fi
+# 通过容器内的设置模块更新，避免以管理员 ID 模拟登录。
+docker exec -u app "$C" node -e '
+  const settings = require("/app/server/lib/settings");
+  const url = process.argv[1];
+  if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(url)) process.exit(1);
+  if (settings.get("notify_public_base") !== url) settings.set("notify_public_base", url);
+  console.log("[ok] 公网地址已同步");
+' "$URL"

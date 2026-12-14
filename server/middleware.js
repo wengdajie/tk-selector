@@ -2,18 +2,22 @@
 const db = require('./db');
 const config = require('./config');
 const mediaauth = require('./lib/mediaauth');
+const session = require('./lib/session');
 
-/** 免密选身份：客户端用 X-User-Id 头声明自己是谁（内网信任模式） */
+// URL 签名只允许媒体和导出读取，不能用于登录续期、查询设置或写入。
+const mediaPath = /^\/(?:videos\/[^/]+\/(?:stream|play)|scripts\/[^/]+\/frames\/\d+|requests\/img\/[^/]+|aivideo\/(?:refs\/[^/]+|jobs\/[^/]+\/(?:file|cover))|downloads\/[^/]+\/file|export\.csv|stats\/members\.csv)$/;
+
 function requireUser(req, res, next) {
-  // 请求头是给 fetch 用的；<video>/<img> 带不了头，走签名 token（t=...）
-  let id = req.get('x-user-id');
-  if (!id && req.query.t) {
+  const claimed = req.get('x-user-id');
+  let id;
+  if (claimed) {
+    id = session.current(req);
+    if (id !== claimed) return res.status(401).json({ error: '登录已失效，请重新登录' });
+  } else if (req.query.t && ['GET', 'HEAD'].includes(req.method) && mediaPath.test(req.path)) {
     id = mediaauth.verify(req.query.t);
     if (!id) return res.status(401).json({ error: '播放链接已过期，请刷新页面' });
   }
-  if (!id && req.query.uid) return res.status(401).json({ error: '播放链接已过期，请刷新页面' });
-  if (!id) id = req.body?.uid;
-  if (!id) return res.status(401).json({ error: '请先选择身份' });
+  if (!id) return res.status(401).json({ error: '请先登录' });
   const user = db.prepare('SELECT * FROM users WHERE id = ? AND active = 1').get(id);
   if (!user) return res.status(401).json({ error: '身份已失效，请重新选择' });
   req.user = user;

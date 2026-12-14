@@ -1,3 +1,4 @@
+import { fetch } from './session-fetch.mjs';
 import fs from 'node:fs';
 
 const BASE = process.argv[2] || 'http://192.168.1.4:8899';
@@ -40,7 +41,9 @@ const run = async () => {
   }
   const admin = login.data.user;
   const users = (await call('/users', { uid: admin.id })).data.items;
-  const ops = users.find(u => u.role === 'ops') || admin;
+  const ops = process.env.OPS_USER && process.env.OPS_PASS
+    ? (await call('/login', { method: 'POST', body: { name: process.env.OPS_USER, password: process.env.OPS_PASS } })).data.user
+    : admin;
   console.log(`  身份: ${admin.name}(admin/${admin.id})  ${ops.name}(ops/${ops.id})\n`);
 
   // ---- 1. 上传 + 指纹去重（同一文件传两次）----

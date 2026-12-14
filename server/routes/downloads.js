@@ -88,7 +88,11 @@ r.get('/downloads/:batchId/file', requireUser, (req, res) => {
     }
     archive.file(f.abs, { name });
   }
-  archive.finalize();
+  res.once('close', () => { if (!res.writableFinished) archive.abort(); });
+  archive.finalize().catch(err => {
+    console.warn('[zip] 流已中断', err.message);
+    res.destroy();
+  });
 });
 
 r.get('/downloads', requireUser, requireAdmin, (req, res) => {

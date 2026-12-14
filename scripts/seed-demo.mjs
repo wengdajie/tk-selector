@@ -1,3 +1,4 @@
+import { fetch } from './session-fetch.mjs';
 /**
  * 演示数据：给本地环境造几条需求、评论、下载记录，方便首次预览效果。
  * 用法：node scripts/seed-demo.mjs [baseUrl]
@@ -15,10 +16,10 @@ const call = async (path, { method = 'GET', body, uid } = {}) => {
   return data;
 };
 
-const users = (await call('/users')).items;
-const admin = users.find(u => u.role === 'admin') || users[0];
-const ops = users.find(u => u.role === 'ops') || admin;
-const shooter = users.find(u => u.role === 'shooter') || admin;
+const { user: admin } = await call('/login', { method: 'POST', body: {
+  name: process.env.ADMIN_USER || '管理员', password: process.env.ADMIN_PASS || 'tkadmin2026',
+} });
+const ops = admin, shooter = admin;
 
 const videos = (await call('/videos?space=daily&limit=20', { uid: admin.id })).items;
 if (!videos.length) {

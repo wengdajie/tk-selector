@@ -1,3 +1,4 @@
+import { fetch } from './session-fetch.mjs';
 /**
  * 接口冒烟测试：node scripts/smoke.mjs [baseUrl] [账号] [密码]
  * 覆盖登录鉴权、列表、评论、下载、需求流转、评分、权限、注册改密、仪表盘。
@@ -45,7 +46,9 @@ const run = async () => {
   ok(r.status === 200 && r.data.user.id === admin.id, '登录态可读取自己');
 
   const users = (await call('/users', { uid: admin.id })).data.items || [];
-  const ops = users.find(u => u.role === 'ops') || admin;
+  const ops = process.env.OPS_USER && process.env.OPS_PASS
+    ? (await call('/login', { method: 'POST', body: { name: process.env.OPS_USER, password: process.env.OPS_PASS } })).data.user
+    : admin;
   ok(users.length >= 1, `读到成员 ${users.length} 人`);
 
   // ---------- 列表 ----------
@@ -94,7 +97,7 @@ const run = async () => {
   ok(r.status === 200, '发起人可删需求');
 
   // ---------- 权限 ----------
-  const other = users.find(u => u.id !== sample.uploader_id && u.role !== 'admin');
+  const other = ops.role !== 'admin' && ops.id !== sample.uploader_id ? ops : null;
   if (other && sample.uploader_id) {
     r = await call(`/videos/${sample.id}`, { method: 'DELETE', uid: other.id });
     ok(r.status === 403, '非上传者不能删素材', r.status);

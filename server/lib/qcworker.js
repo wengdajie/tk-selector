@@ -29,13 +29,13 @@ const updateFail = db.prepare("UPDATE videos SET qc_status='failed', qc_flags='q
 /** 找相似素材：时长接近 + 至少 2 帧命中 + 最小距离 */
 function findSimilar(v, hashes) {
   if (!hashes.length) return { simOf: null, simDist: null };
+  const duration = Number(v.duration) || 0;
+  const tol = Math.max(1, duration * 0.05);
   const rows = db.prepare(
-    "SELECT id, duration, phash FROM videos WHERE id <> ? AND phash IS NOT NULL AND phash <> ''"
-  ).all(v.id);
-  const tol = Math.max(1, (Number(v.duration) || 0) * 0.05);
+    "SELECT id, duration, phash FROM videos WHERE id <> ? AND phash IS NOT NULL AND phash <> '' AND duration BETWEEN ? AND ?"
+  ).iterate(v.id, duration - tol, duration + tol);
   let best = null;
   for (const r of rows) {
-    if (Math.abs((Number(r.duration) || 0) - (Number(v.duration) || 0)) > tol) continue;
     const other = phash.parseHashes(r.phash);
     if (phash.matchCount(hashes, other, 8) < Math.min(2, hashes.length)) continue;
     const dist = phash.bestDistance(hashes, other);
@@ -86,7 +86,7 @@ async function processOne(v) {
 }
 
 async function tick() {
-  if (state.running) return;
+  if (state.running || process.env.QC_ENABLED === '0') return;
   state.running = true;
   try {
     const rows = pickPending.all();
@@ -99,8 +99,8 @@ async function tick() {
     }
     state.lastRunAt = Date.now();
   } finally {
-    state.pending = countPending.get().c;
     state.running = false;
+    state.pending = countPending.get().c;
   }
 }
 
@@ -120,8 +120,8 @@ function start() {
   }
   state.pending = countPending.get().c;
   console.log(`[qc] 体检队列启动，待处理 ${state.pending} 条`);
-  if (state.pending > 0) setTimeout(() => tick().catch(() => {}), 3000);
-  timer = setInterval(() => tick().catch(() => {}), 20_000);
+  if (state.pending > 0) setTimeout(() => tick().catch(e => console.warn('[qc] 队列异常', e.message)), 3000);
+  timer = setInterval(() => tick().catch(e => console.warn('[qc] 队列异常', e.message)), 20_000);
   timer.unref?.();
 }
 

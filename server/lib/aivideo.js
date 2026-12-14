@@ -70,14 +70,14 @@ const Q = {
     INSERT INTO ai_video_jobs (id, model, prompt, params, status, progress, created_by, source_type, source_id, created_at)
     VALUES (@id, @model, @prompt, @params, 'queued', 0, @created_by, @source_type, @source_id, @created_at)
   `),
-  setRemote: db.prepare("UPDATE ai_video_jobs SET remote_id = ?, status = 'running', started_at = ?, progress = ? WHERE id = ?"),
-  setProgress: db.prepare('UPDATE ai_video_jobs SET progress = ?, status = ? WHERE id = ?'),
-  setDone: db.prepare(`UPDATE ai_video_jobs SET status = 'succeeded', progress = 100, result_path = ?, cover_path = ?, save_path = ?, credits = ?, usage = ?, finished_at = ? WHERE id = ?`),
-  setFail: db.prepare('UPDATE ai_video_jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?'),
+  claim: db.prepare("UPDATE ai_video_jobs SET status='running', started_at=? WHERE id=? AND status='queued'"),
+  setRemote: db.prepare("UPDATE ai_video_jobs SET remote_id = ?, status = 'running', started_at = ?, progress = ? WHERE id = ? AND status = 'running'"),
+  setProgress: db.prepare("UPDATE ai_video_jobs SET progress = ?, status = ? WHERE id = ? AND status = 'running'"),
+  setDone: db.prepare(`UPDATE ai_video_jobs SET status = 'succeeded', progress = 100, result_path = ?, cover_path = ?, save_path = ?, credits = ?, usage = ?, finished_at = ? WHERE id = ? AND status = 'running'`),
+  setFail: db.prepare("UPDATE ai_video_jobs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'"),
   setCanceled: db.prepare("UPDATE ai_video_jobs SET status = 'canceled', finished_at = ? WHERE id = ?"),
   queueCount: () => db.prepare("SELECT COUNT(*) c FROM ai_video_jobs WHERE status = 'queued'").get(),
   running: db.prepare("SELECT * FROM ai_video_jobs WHERE status = 'running'"),
-  recover: db.prepare("UPDATE ai_video_jobs SET status = 'queued', remote_id = NULL, started_at = NULL WHERE id = ?"),
 };
 
 const shape = row => ({
@@ -134,9 +134,11 @@ function authHeaders() {
   return { 'content-type': 'application/json', authorization: `Bearer ${key}` };
 }
 
-function fileToDataUrl(relOrAbs) {
+async function fileToDataUrl(relOrAbs, budget) {
   const abs = path.isAbsolute(relOrAbs) ? relOrAbs : path.join(refsDir, relOrAbs);
-  const st = fs.statSync(abs);
+  const st = await fs.promises.stat(abs);
+  budget.left -= st.size;
+  if (budget.left < 0) throw new Error(`参考素材总大小超过 ${budget.mb} MB，请压缩素材后重试`);
   const ext = path.extname(abs).toLowerCase();
   const mime = ext === '.png' ? 'image/png'
     : ext === '.webp' ? 'image/webp'
@@ -144,25 +146,25 @@ function fileToDataUrl(relOrAbs) {
         : ext === '.wav' ? 'audio/wav'
           : ext === '.m4a' ? 'audio/mp4'
             : ext === '.mp4' ? 'video/mp4' : 'application/octet-stream';
-  return `data:${mime};base64,${fs.readFileSync(abs).toString('base64')}`;
+  return `data:${mime};base64,${(await fs.promises.readFile(abs)).toString('base64')}`;
 }
 
 /** 把一条参考素材归一成「公网 URL 或 base64 data URL」 */
-function refSource(x) {
+function refSource(x, budget) {
   if (typeof x === 'string') {
     if (/^https?:\/\//i.test(x)) return x;   // 公网地址：让服务商自己拉
-    return fileToDataUrl(x);                 // 本地文件名 → base64
+    return fileToDataUrl(x, budget);                 // 本地文件名 → base64
   }
   if (x && typeof x === 'object') {
     if (x.url && /^https?:\/\//i.test(String(x.url))) return String(x.url);
     const rel = x.path || x.file || (x.url ? path.basename(String(x.url)) : '');
-    if (rel) return fileToDataUrl(rel);
+    if (rel) return fileToDataUrl(rel, budget);
   }
   return '';
 }
 
 /** 按模型能力组装请求体（字段参考 grsai 文档） */
-function buildBody(job) {
+async function buildBody(job) {
   const p = safeJson(job.params);
   const caps = MODELS[job.model]?.supports || {};
   const body = {
@@ -175,21 +177,28 @@ function buildBody(job) {
   };
   if (p.seed) body.seed = Number(p.seed);
 
-  const first = p.firstFrame ? fileToDataUrl(p.firstFrame) : '';
-  const last = p.lastFrame ? fileToDataUrl(p.lastFrame) : '';
-  const images = (p.refImages || []).filter(Boolean).map(refSource).filter(Boolean);
-  const audios = (p.refAudios || []).filter(Boolean).map(refSource).filter(Boolean);
-  // wan 文档：videos 项只认 url；agnes 文档：url + requireAudio（boolean，默认 false）
-  // 坑：requireAudio 传字符串 "false" 会被网关判为类型错误 →
-  //     400 Parameter data type error, please check if the parameter data type is correct.
-  //     所以这里只在不满足默认值时才带 true，其余一律不传（等价的 false 也省掉字段）。
-  const videos = (p.refVideos || []).filter(Boolean).map(x => {
-    const url = refSource(x);
-    if (!url) return null;
+  const mb = Math.max(1, Number(process.env.AIVIDEO_MAX_REF_MB) || 64);
+  const budget = { mb, left: mb * 1024 * 1024 };
+  const load = async refs => {
+    const result = [];
+    for (const ref of refs || []) {
+      const url = await refSource(ref, budget);
+      if (url) result.push(url);
+    }
+    return result;
+  };
+  const images = await load(p.refImages);
+  const first = !images.length && p.firstFrame ? await fileToDataUrl(p.firstFrame, budget) : '';
+  const last = !images.length && p.lastFrame ? await fileToDataUrl(p.lastFrame, budget) : '';
+  const audios = first || last ? [] : await load(p.refAudios);
+  const videos = [];
+  for (const x of p.refVideos || []) {
+    const url = await refSource(x, budget);
+    if (!url) continue;
     const item = { url };
-    if (caps.videosRequireFlag && isTrue(x && x.requireAudio)) item.requireAudio = true;
-    return item;
-  }).filter(Boolean);
+    if (caps.videosRequireFlag && isTrue(x.requireAudio)) item.requireAudio = true;
+    videos.push(item);
+  }
 
   // 文档：firstFrame/lastFrame 与 images、audios 互斥 → 有参考图就只用参考图
   const useImages = images.length > 0;
@@ -272,7 +281,17 @@ async function finish(job, result) {
   fs.mkdirSync(outDir, { recursive: true });
   const rel = `aivideo/out/${job.id}.mp4`;
   const dest = path.join(config.dataDir, rel);
-  const size = await downloadTo(url, dest);
+  let size;
+  try {
+    size = await downloadTo(url, dest);
+  } catch (e) {
+    await fs.promises.rm(dest, { force: true }).catch(() => {});
+    throw e;
+  }
+  if (Q.get.get(job.id)?.status !== 'running') {
+    await fs.promises.rm(dest, { force: true });
+    return;
+  }
 
   // 抽首帧当封面（失败不影响成片）
   let coverRel = null;
@@ -299,10 +318,16 @@ async function finish(job, result) {
     console.warn(`[aivideo] ${job.id} 复制到可浏览目录失败（不影响成片）:`, e.message);
   }
 
-  Q.setDone.run(rel, coverRel, saveRel,
+  const saved = Q.setDone.run(rel, coverRel, saveRel,
     result?.usage?.credits || null,
     result?.usage ? JSON.stringify(result.usage) : null,
     Date.now(), job.id);
+  if (!saved.changes) {
+    for (const file of [rel, coverRel, saveRel].filter(Boolean)) {
+      await fs.promises.rm(path.resolve(config.dataDir, file), { force: true }).catch(e => console.warn('[aivideo]', e.message));
+    }
+    return;
+  }
   console.log(`[aivideo] ${job.id} 成片已保存（${(size / 1024 / 1024).toFixed(1)}MB）→ ${rel}`);
 }
 
@@ -326,10 +351,11 @@ function startJob(job) {
       console.warn(`[aivideo] ${job.id} 失败:`, e.message);
       Q.setFail.run('failed', e.message || '生成失败', Date.now(), job.id);
     })
+    .catch(e => console.warn('[aivideo] 无法记录任务失败', e.message))
     .finally(() => {
       state.busy = false;
       state.jobId = null;
-      setTimeout(() => tick().catch(() => {}), 300);   // 立刻接下一个
+      setTimeout(() => tick().catch(e => console.warn('[aivideo] 队列异常', e.message)), 300);   // 立刻接下一个
     });
 }
 
@@ -339,11 +365,12 @@ async function runJob(job) {
 
   // 1) 提交（恢复的任务跳过）
   if (!remoteId) {
-    const body = buildBody(job);
+    const body = await buildBody(job);
+    if (Q.get.get(job.id)?.status !== 'running') return;
     const created = await postJson(`${apiBase()}/v1/api/generate`, body, 60000);
     remoteId = created?.id;
     if (!remoteId) throw new Error(created?.error || '服务商没有返回任务 ID');
-    Q.setRemote.run(remoteId, Date.now(), Number(created?.progress) || 0, job.id);
+    if (!Q.setRemote.run(remoteId, Date.now(), Number(created?.progress) || 0, job.id).changes) return;
     console.log(`[aivideo] ${job.id} 已提交（${job.model} / ${body.resolution} / ${body.duration}s）→ ${remoteId}`);
     // 某些模型同步返回结果
     if (created.status === 'succeeded' && created.results?.[0]?.url) {
@@ -353,12 +380,22 @@ async function runJob(job) {
 
   // 2) 轮询
   const deadline = (job.started_at || Date.now()) + cfg.timeoutMs;
+  let retries = 0;
   for (;;) {
     if (Date.now() > deadline) throw new Error(`任务超时（${Math.round(cfg.timeoutMs / 60000)} 分钟），服务商侧会自动退款`);
     const cur = Q.get.get(job.id);
     if (!cur || cur.status === 'canceled') return;   // 用户取消
     await sleep(cfg.pollMs);
-    const r = await getJson(`${apiBase()}/v1/api/result?id=${encodeURIComponent(remoteId)}`);
+    if (Q.get.get(job.id)?.status !== 'running') return;
+    let r;
+    try {
+      r = await getJson(`${apiBase()}/v1/api/result?id=${encodeURIComponent(remoteId)}`);
+      retries = 0;
+    } catch (err) {
+      if (++retries > 3 || (err.status < 500 && err.status !== 429)) throw err;
+      continue;
+    }
+    if (Q.get.get(job.id)?.status !== 'running') return;
     const st = String(r.status || '');
     const progress = Math.min(99, Math.max(0, Number(r.progress) || 0));
     if (st === 'succeeded') {
@@ -373,8 +410,13 @@ async function runJob(job) {
 
 async function tick() {
   if (state.busy) return;
-  const next = Q.nextQueued.get();
-  if (!next) return;
+  const next = Q.running.get() || Q.nextQueued.get();
+  if (!next || !settings.getAiVideo().enabled) return;
+  if (next.status === 'running' && !next.remote_id) {
+    Q.setFail.run('failed', '提交结果未知，请核对服务商记录后再重试', Date.now(), next.id);
+    return;
+  }
+  if (next.status === 'queued' && !Q.claim.run(Date.now(), next.id).changes) return;
   startJob(next);
 }
 
@@ -396,7 +438,7 @@ function enqueue({ model, prompt, params, createdBy, sourceType = 'manual', sour
     source_type: sourceType, source_id: sourceId || null,
     created_at: Date.now(),
   });
-  setTimeout(() => tick().catch(() => {}), 50);
+  setTimeout(() => tick().catch(e => console.warn('[aivideo] 队列异常', e.message)), 50);
   return shape(Q.get.get(id));
 }
 
@@ -452,18 +494,18 @@ function snapshot() {
   return { busy: state.busy, running: running[0] || null, queued: Q.queueCount().c, lastError: state.lastError };
 }
 
-/** 启动恢复：running 继续轮询，没 remote_id 的重新排队 */
+/** 启动恢复：running 继续轮询，避免重复提交未确认的任务 */
 function recoverStale() {
   for (const row of Q.running.all()) {
     if (!row.remote_id) {
-      Q.recover.run(row.id);
-      console.log(`[aivideo] ${row.id} 没有 remote_id，重新排队`);
+      Q.setFail.run("failed", "提交时服务中断，请核对服务商记录后再重试", Date.now(), row.id);
+      console.log(`[aivideo] ${row.id} 提交结果未知，暂停重提`);
     } else {
       console.log(`[aivideo] ${row.id} 恢复轮询（${row.remote_id}）`);
-      startJob(row);   // 直接接管
+      // 由 tick 逐个恢复，避免并行接管多个任务。
     }
   }
-  setTimeout(() => tick().catch(() => {}), 1000);
+  setTimeout(() => tick().catch(e => console.warn('[aivideo] 队列异常', e.message)), 1000);
 }
 
 function start() {
@@ -473,7 +515,7 @@ function start() {
     return;
   }
   recoverStale();
-  const timer = setInterval(() => tick().catch(() => {}), 3000);
+  const timer = setInterval(() => tick().catch(e => console.warn('[aivideo] 队列异常', e.message)), 3000);
   timer.unref?.();
   console.log('[aivideo] 单条队列启动');
 }

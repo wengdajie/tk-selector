@@ -71,7 +71,7 @@ async function thumbnail(file, outAbs, duration = 0) {
   ];
   try {
     const { file: bin, args: ffArgs } = ffspawn.ffmpegCmd(args, { withThreads: false });
-    await run(bin, ffArgs, 45_000);
+    await ffspawn.withSlot(() => run(bin, ffArgs, 45_000));
     if (!fs.existsSync(outAbs) || fs.statSync(outAbs).size === 0) throw new Error('thumbnail empty');
     return outAbs;
   } catch (e) {
@@ -86,7 +86,7 @@ async function thumbnail(file, outAbs, duration = 0) {
 
 /** 文件指纹：大小 + 首尾各 1MB 的 md5，跨次复制也能识别同一素材 */
 async function fingerprint(file) {
-  const size = fs.statSync(file).size;
+  const size = (await fs.promises.stat(file)).size;
   const hash = crypto.createHash('md5').update(String(size));
   const fh = await fs.promises.open(file, 'r');
   try {

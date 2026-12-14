@@ -93,9 +93,9 @@ const S = {
 };
 
 const VIEW_META = {
-  dashboard: { title: '工作仪表盘', sub: '团队今天干了什么，数据说话' },
-  daily: { title: '每日选片', sub: '拍摄投递的素材，挑一条开干' },
-  library: { title: '素材库', sub: '沉淀下来的通用素材，随时取用' },
+  dashboard: { title: '工作仪表盘', sub: '团队产出与素材表现' },
+  daily: { title: '每日选片', sub: '按日期、阶段和评分筛选拍摄素材' },
+  library: { title: '素材库', sub: '浏览与复用团队素材' },
   requests: { title: '视频需求', sub: '运营发需求，拍摄认领交付' },
   scripts: { title: '脚本库', sub: 'AI 把成片拆成钩子、分镜和口播稿' },
   aivideo: { title: 'AI 视频', sub: '首尾帧 + 参考素材，AI 直接出片（单条队列）' },
@@ -134,6 +134,7 @@ init();
 async function init() {
   initTheme();
   setUnauthorizedHandler(() => {
+    S.user = null;
     setUser(null);
     showAuth();
   });
@@ -214,6 +215,7 @@ function bindAuth() {
     } catch (ex) {
       err.textContent = ex.message;
       err.hidden = false;
+    } finally {
       btn.disabled = false;
       btn.textContent = '进入工作台';
     }
@@ -242,6 +244,7 @@ function bindAuth() {
     } catch (ex) {
       err.textContent = ex.message;
       err.hidden = false;
+    } finally {
       btn.disabled = false;
       btn.textContent = '创建账号并进入';
     }
@@ -275,6 +278,9 @@ function bindGlobal() {
 
 /* ========================= 身份 ========================= */
 function showAuth() {
+  document.querySelector('#authTabs [data-tab="login"]').click();
+  S.cardCache = null;
+  $('#view').replaceChildren();
   document.getElementById('app').hidden = true;
   document.getElementById('auth').hidden = false;
   document.getElementById('drawer').hidden = true;
@@ -284,6 +290,9 @@ function showAuth() {
 
 function enterApp(user, view = 'dashboard', mediaToken = null) {
   setUser(user, mediaToken);
+  $('#loginPass').value = '';
+  $('#regPass').value = '';
+  $('#regPass2').value = '';
   S.user = user;
   if (!S.date) S.date = ymd();
   applyRoleUi();
@@ -381,7 +390,9 @@ function openPasswordModal() {
   setTimeout(() => oldPass.focus(), 60);
 }
 
-function logout() {
+async function logout() {
+  try { await api('/logout', { method: 'POST', timeout: 5000 }); }
+  catch { toast('未能通知服务器，已清除本机登录状态', 'err'); }
   setUser(null);
   S.user = null;
   S.dash = null;
@@ -408,11 +419,16 @@ function switchView(view, force = false) {
   const meta = VIEW_META[view] || VIEW_META.dashboard;
   $('#viewTitle').textContent = meta.title;
   $('#viewSub').textContent = meta.sub;
-  document.querySelectorAll('#nav button, #navMain button, #mobileNav button')
-    .forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  document.querySelectorAll('#nav button, #navMain button, #navAdmin button, #mobileNav button')
+    .forEach(b => {
+      const current = b.dataset.view === view;
+      b.classList.toggle('on', current);
+      if (current) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
   const showSearch = ['daily', 'library', 'requests', 'scripts'].includes(view);
   const searchBox = document.querySelector('.search');
-  if (searchBox) searchBox.style.display = showSearch ? '' : 'none';
+  if (searchBox) searchBox.hidden = !showSearch;
   $('#uploadBtn').style.display = ['dashboard', 'records', 'members', 'scripts', 'settings', 'aivideo'].includes(view) ? 'none' : '';
   S.offset = 0;
   renderToolbar();
@@ -541,7 +557,7 @@ function renderFilterBar() {
   }
   bar.append(seg);
 
-  const tags = el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } });
+  const tags = el('div', { class: 'filter-tags' });
   if (S.tag) {
     tags.append(el('button', { class: 'tchip on', onclick: () => { S.tag = ''; renderToolbar(); reload(); } }, `${S.tag} ✕`));
   }
@@ -928,11 +944,11 @@ function renderDashboard(d) {
 
   // ---- 趋势 ----
   const maxV = Math.max(1, ...d.trend.flatMap(t => [t.uploads, t.comments, t.downloads, t.aiDownloads || 0]));
-  const H = 132;
+  const H = 100;
   const seg = (cls, v) => el('i', {
     class: `bar-seg ${cls}`,
     style: {
-      height: (v > 0 ? Math.max(3, Math.round(v / maxV * H)) : 2) + 'px',
+      height: (v > 0 ? Math.max(3, Math.round(v / maxV * H)) : 1) + '%',
       ...(v > 0 ? {} : { background: 'var(--line)' }),
     },
   });
@@ -948,7 +964,7 @@ function renderDashboard(d) {
     )),
   );
 
-  const trendPanel = panel(`近 ${d.days} 天动态`, '素材入库 / 评论 / 素材下载 / AI 成片下载', chart,
+  const trendPanel = panel(isCustom ? '区间动态' : `近 ${d.days} 天动态`, '', chart,
     el('div', { class: 'legend' },
       el('span', {}, el('i', { class: 'l-up' }), '素材'),
       el('span', {}, el('i', { class: 'l-cm' }), '评论'),
@@ -1141,8 +1157,10 @@ function renderDashboard(d) {
     ),
   );
 
-  // 拍摄产出：紧跟 KPI，只统计拍摄成员入片数量
-  root.append(dashSection('拍摄产出', '谁这个月拍得多，一眼看清', membersPanel()));
+  root.append(el('div', { class: 'dash-cols overview-charts' }, trendPanel, distPanel));
+
+  // 只统计拍摄成员入片数量
+  root.append(dashSection('拍摄产出', '按拍摄成员查看入库数量', membersPanel()));
 
   root.append(dashSection('上传与下载明细', `${d.days} 天 · 拍摄上传量 与 运营下载构成`,
     el('div', { class: 'dash-cols' },
@@ -1220,8 +1238,7 @@ function renderDashboard(d) {
         : el('div', {}, unitWrap, dlSumRow,
             emptyState({ icon: '↓', title: '这段时间还没有下载', message: '换个时间范围看看，或者等运营下载几条素材' })))));
 
-  root.append(dashSection('内容与流水线', '入库趋势、评分分布、筛选推进', 
-    el('div', { class: 'dash-cols' }, trendPanel, distPanel),
+  root.append(dashSection('内容与流水线', '筛选阶段与内容评分',
     el('div', { class: 'dash-cols' }, pipelinePanel(), dimsPanel())));
 
   root.append(dashSection('团队协作', '榜单、活跃度、需求与动态',
@@ -1281,18 +1298,24 @@ async function loadAiVideo() {
 
 function startAivPoll() {
   if (aivPoll) return;
-  aivPoll = setInterval(async () => {
-    if (S.view !== 'aivideo') { clearInterval(aivPoll); aivPoll = null; return; }
+  let delay = 4000;
+  const poll = async () => {
+    if (S.view !== 'aivideo' || !getUser()) { aivPoll = null; return; }
+    if (document.hidden) { aivPoll = setTimeout(poll, 5000); return; }
     try {
-      const j = await api('/aivideo/jobs?limit=60');
+      const j = await api('/aivideo/jobs?limit=60', { timeout: 15000 });
+      if (S.view !== 'aivideo' || !getUser()) { aivPoll = null; return; }
+      delay = 4000;
       S.aivideoJobs = j.items || [];
       S.aivideoQueue = j.queue || null;
       const box = document.getElementById('aivQueue');
       if (box) box.replaceChildren(...aivQueueBody());
       const hist = document.getElementById('aivHist');
       if (hist) hist.replaceChildren(aivHistoryBody());
-    } catch { /* 轮询失败静默，下次再试 */ }
-  }, 4000);
+    } catch { delay = Math.min(delay * 2, 30000); }
+    aivPoll = setTimeout(poll, delay);
+  };
+  aivPoll = setTimeout(poll, delay);
 }
 
 function renderAiVideoView() {
@@ -3079,7 +3102,9 @@ async function refreshStats() {
 
 /* ========================= 渲染：视频 ========================= */
 /** 卡片内容指纹：变了才重建 DOM，否则复用节点（避免筛选时 60 张图重新解码） */
-const cardSig = v => `${v.rating || 0}|${v.status || ''}|${v.tags || ''}|${v.download_count || 0}|${v.thumb_path || ''}`;
+const cardSig = v => JSON.stringify([S.layout, v.updated_at, v.rating, v.status, v.tags,
+  v.download_count, v.comment_count, v.thumb_path, v.title, v.qc_status, v.qc_flags, v.stage,
+  v.last_downloader_name, v.uploader_name, v.uploader_color, v.sim_of]);
 
 function renderList() {
   const view = $('#view');

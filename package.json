@@ -1,13 +1,14 @@
 {
   "name": "tk-selector",
-  "version": "1.23.5",
+  "version": "1.24.0",
   "private": true,
   "description": "TK 产品视频选片工作台 - 每日选片 / 素材库 / 视频需求 / AI 脚本拆解",
   "main": "server/index.js",
   "type": "commonjs",
   "scripts": {
     "start": "node server/index.js",
-    "dev": "node --watch server/index.js"
+    "dev": "node --watch server/index.js",
+    "test": "node scripts/verify-recovery.mjs && node scripts/verify-scripts.mjs"
   },
   "engines": {
     "node": ">=20"

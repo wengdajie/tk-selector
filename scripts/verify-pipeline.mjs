@@ -1,3 +1,4 @@
+import { fetch } from './session-fetch.mjs';
 import fs from 'node:fs';
 const BASE = process.argv[2] || 'http://127.0.0.1:8081';
 let pass = 0, fail = 0;

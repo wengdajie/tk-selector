@@ -13,14 +13,14 @@ const ffspawn = require('./ffspawn');
  * （media.run 成功时只回传 stdout，会丢掉这些分析结果）
  */
 function runCapture(args, timeout) {
-  return new Promise(resolve => {
+  return ffspawn.withSlot(() => new Promise(resolve => {
     const { file, args: ffArgs } = ffspawn.ffmpegCmd(args);
     execFile(file, ffArgs, {
       timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
     }, (err, stdout, stderr) => {
       resolve({ err, stdout: stdout || '', stderr: stderr || '' });
     });
-  });
+  }));
 }
 
 /** 每项检查的权重，用于算 0-100 的体检分 */

@@ -1,13 +1,9 @@
 'use strict';
+const asyncRoute = require('./lib/asyncRoute');
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const config = require('./config');
-const scanner = require('./lib/scanner');
-const { requireUser, requireAdmin } = require('./middleware');
-
-require('./db'); // 初始化表结构与种子数据
-
 /* ---------------- 崩溃兜底 ----------------
  * Node 默认遇未捕获异常会直接退出；这里额外做两件事：
  *   1) 把现场写进 <data>/logs/crash.log（容器日志会被轮转，排障时常已丢）
@@ -41,7 +37,11 @@ function bail(kind, err) {
 process.on('uncaughtException', err => bail('uncaughtException', err));
 process.on('unhandledRejection', err => bail('unhandledRejection', err));
 
+const db = require('./db');
+const scanner = require('./lib/scanner');
+const { requireUser } = require('./middleware');
 const app = express();
+let stopping = false;
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
@@ -60,6 +60,15 @@ app.use((req, res, next) => {
 });
 
 app.get('/healthz', (req, res) => res.json({ ok: true, ts: Date.now() }));
+
+app.get('/readyz', (req, res) => {
+  try {
+    if (stopping) return res.sendStatus(503);
+    db.prepare('SELECT id FROM users LIMIT 1').get();
+    for (const dir of [config.dataDir, config.mediaDir]) fs.accessSync(dir, fs.constants.R_OK | fs.constants.W_OK);
+    res.json({ ok: true });
+  } catch { res.status(503).json({ ok: false }); }
+});
 
 // 版本自检：用来确认镜像里到底是哪份代码
 const pkg = require('../package.json');
@@ -93,10 +102,10 @@ app.use('/api', require('./routes/aivideo'));
 require('./lib/scriptgen').recoverStale();
 
 // 手动触发目录扫描
-app.post('/api/scan', requireUser, async (req, res) => {
+app.post('/api/scan', requireUser, asyncRoute(async (req, res) => {
   const result = await scanner.scanNow({ reason: `manual:${req.user.name}`, uploaderId: null });
   res.json({ result, state: scanner.state });
-});
+}));
 app.get('/api/scan/status', requireUser, (req, res) => res.json(scanner.state));
 
 // 静态资源
@@ -126,6 +135,11 @@ app.use((req, res) => res.status(404).json({ error: '接口不存在' }));
 
 // 统一错误处理
 app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (/^SQLITE_(BUSY|LOCKED)/.test(err.code)) {
+    console.warn('[db] 写入繁忙', req.method, req.path);
+    return res.set('Retry-After', '2').status(503).json({ error: '数据库繁忙，请稍后重试' });
+  }
   const status = err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
   if (status >= 500) console.error('[error]', err);
   res.status(status).json({
@@ -135,16 +149,25 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(config.port, config.host, () => {
+const server = app.listen(config.port, config.host, () => {
   console.log(`\n  TK 选片工作台 → http://${config.host}:${config.port}`);
   console.log(`  数据目录   ${config.dataDir}`);
   console.log(`  媒体目录   ${config.mediaDir}`);
   console.log(`  扫描目录   ${config.scanDir} (${config.scanMode})`);
+  try { require('./lib/reconcile').reconcileMedia(); } catch (e) { console.warn('[reconcile] 启动对账失败:', e.message); }
+  try { require('./lib/proxy').start(); } catch (e) { console.warn('[proxy] 启动失败:', e.message); }
   scanner.startScheduler();
   try { require('./lib/qcworker').start(); } catch (e) { console.warn('[qc] 启动失败:', e.message); }
-  try { require('./lib/proxy').recoverStale(); require('./lib/proxy').gc(); } catch (e) { console.warn('[proxy] 启动复位/清理失败:', e.message); }
-  try { require('./lib/reconcile').reconcileMedia(); } catch (e) { console.warn('[reconcile] 启动对账失败:', e.message); }
   try { require('./lib/aivideo').start(); } catch (e) { console.warn('[aivideo] 启动失败:', e.message); }
 });
+
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 8500).unref();
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
 
 module.exports = app;

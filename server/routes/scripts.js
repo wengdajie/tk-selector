@@ -1,4 +1,5 @@
 'use strict';
+const asyncRoute = require('../lib/asyncRoute');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
@@ -45,9 +46,9 @@ function cleanFrames(row) {
 }
 
 /** AI 配置自检（不消耗 token） */
-r.get('/ai/status', requireUser, async (req, res) => {
+r.get('/ai/status', requireUser, asyncRoute(async (req, res) => {
   res.json(await ai.status());
-});
+}));
 
 /** 触发拆解 */
 r.post('/videos/:id/analyze', requireUser, (req, res) => {

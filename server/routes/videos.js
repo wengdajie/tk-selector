@@ -1,4 +1,5 @@
 'use strict';
+const asyncRoute = require('../lib/asyncRoute');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
@@ -301,15 +302,19 @@ r.get('/videos/:id/stream', requireUser, (req, res) => {
 });
 
 /** 播放版：优先 H.264 代理（手机流畅），没有就现转或先发原片 */
-r.get('/videos/:id/play', requireUser, async (req, res) => {
+r.get('/videos/:id/play', requireUser, asyncRoute(async (req, res) => {
   const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(req.params.id);
   if (!v) return res.status(404).json({ error: '视频不存在' });
   const abs = path.join(config.mediaDir, v.file_path);
   if (!fs.existsSync(abs)) return res.status(410).json({ error: '源文件已被移动或删除' });
   const proxy = require('../lib/proxy');
   // 首次播放：最多等 4 秒，否则先发原片并告诉前端「正在转码」（前端会自动重试）
-  if (!proxy.isReady(v.id) && proxy.needsProxy(v)) {
-    await proxy.queue(v.id, { maxWaitMs: 4000 });
+  let pending = false;
+  if (proxy.enabled && !proxy.isReady(v.id) && proxy.needsProxy(v)) {
+    try {
+      const result = await proxy.queue(v.id, { maxWaitMs: 4000 });
+      pending = !!result.timedOut;
+    } catch (e) { console.warn('[play] 播放版排队失败，回退原片', e.message); }
   }
   if (proxy.isReady(v.id)) {
     res.setHeader('Content-Type', 'video/mp4');
@@ -320,15 +325,17 @@ r.get('/videos/:id/play', requireUser, async (req, res) => {
   res.setHeader('Content-Type', v.mime);
   res.setHeader('Cache-Control', 'private, max-age=3600');
   res.setHeader('X-Play-Source', 'original');
-  if (proxy.needsProxy(v)) res.setHeader('X-Proxy-Pending', '1');   // 前端据此继续重试
+  if (pending) res.setHeader('X-Proxy-Pending', '1');   // 前端据此继续重试
   return res.sendFile(abs);
-});
+}));
 
 /** 手动触发/排队播放版转码 */
 r.post('/videos/:id/proxy', requireUser, requireAdmin, (req, res) => {
   const v = db.prepare('SELECT id FROM videos WHERE id = ?').get(req.params.id);
   if (!v) return res.status(404).json({ error: '视频不存在' });
-  require('../lib/proxy').queue(v.id, { force: true }).catch(() => {});
+  const proxy = require('../lib/proxy');
+  if (!proxy.enabled) return res.status(409).json({ error: '播放版转码已关闭' });
+  proxy.queue(v.id, { force: true }).catch(e => console.warn('[proxy]', e.message));
   res.json({ ok: true, queued: true });
 });
 
@@ -341,47 +348,51 @@ r.get('/videos/:id/thumb', (req, res) => {
   res.sendFile(abs);
 });
 
-r.post('/videos/upload', requireUser, (req, res) => {
-  upload.array('files', 30)(req, res, async (err) => {
+r.post('/videos/upload', requireUser, (req, res, next) => {
+  upload.array('files', 30)(req, res, err => {
     if (err) {
       return res.status(400).json({ error: err.message || '上传失败' });
     }
-    const files = req.files || [];
-    if (!files.length) return res.status(400).json({ error: '没有收到文件' });
-    const space = req.body.space === 'library' ? 'library' : 'daily';
-    const shootDate = /^\d{4}-\d{2}-\d{2}$/.test(req.body.shootDate || '') ? req.body.shootDate : ymd();
-    const requestId = req.body.requestId || null;
-    const tags = String(req.body.tags || '').split(',').map(s => s.trim()).filter(Boolean).join(',');
+    handleUpload(req, res, next);
+  });
+});
 
-    const added = [];
-    const duplicates = [];
-    const failed = [];
-    for (const f of files) {
-      try {
-        const { video, duplicate } = await ingest({
-          srcPath: f.path,
-          origName: Buffer.from(f.originalname, 'latin1').toString('utf8'),
-          space,
-          shootDate,
-          uploaderId: req.user.id,
-          source: 'upload',
-          removeSource: true,
-          title: req.body.title ? String(req.body.title).slice(0, 120) : null,
-          requestId,
-          tags,
-        });
-        (duplicate ? duplicates : added).push(video);
-      } catch (e) {
-        failed.push({ name: f.originalname, error: e.message });
-        try { fs.unlinkSync(f.path); } catch { /* ignore */ }
-      }
+const handleUpload = asyncRoute(async (req, res) => {
+  const files = req.files || [];
+  if (!files.length) return res.status(400).json({ error: '没有收到文件' });
+  const space = req.body.space === 'library' ? 'library' : 'daily';
+  const shootDate = /^\d{4}-\d{2}-\d{2}$/.test(req.body.shootDate || '') ? req.body.shootDate : ymd();
+  const requestId = req.body.requestId || null;
+  const tags = String(req.body.tags || '').split(',').map(s => s.trim()).filter(Boolean).join(',');
+
+  const added = [];
+  const duplicates = [];
+  const failed = [];
+  for (const f of files) {
+    try {
+      const { video, duplicate } = await ingest({
+        srcPath: f.path,
+        origName: Buffer.from(f.originalname, 'latin1').toString('utf8'),
+        space,
+        shootDate,
+        uploaderId: req.user.id,
+        source: 'upload',
+        removeSource: true,
+        title: req.body.title ? String(req.body.title).slice(0, 120) : null,
+        requestId,
+        tags,
+      });
+      (duplicate ? duplicates : added).push(video);
+    } catch (e) {
+      failed.push({ name: f.originalname, error: e.message });
+      try { fs.unlinkSync(f.path); } catch { /* ignore */ }
     }
-    // 群通知：新素材入库（fire-and-forget，失败只记日志）
-    if (added.length) notify.onUpload(added, req.user).catch(e => console.warn('[notify] 入库通知失败:', e.message));
-    res.status(added.length ? 201 : 200).json({
-      added: added.length, duplicates: duplicates.length, failed,
-      items: added,
-    });
+  }
+  // 群通知：新素材入库（fire-and-forget，失败只记日志）
+  if (added.length) notify.onUpload(added, req.user).catch(e => console.warn('[notify] 入库通知失败:', e.message));
+  res.status(added.length ? 201 : 200).json({
+    added: added.length, duplicates: duplicates.length, failed,
+    items: added,
   });
 });
 
@@ -456,7 +467,7 @@ r.patch('/videos/:id', requireUser, (req, res) => {
   res.json({ video: shape(db.prepare(`${LIST_SELECT} WHERE v.id = ?`).get(v.id)) });
 });
 
-r.delete('/videos/:id', requireUser, async (req, res) => {
+r.delete('/videos/:id', requireUser, asyncRoute(async (req, res) => {
   const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(req.params.id);
   if (!v) return res.status(404).json({ error: '视频不存在' });
   if (!canMove(req.user, v)) return res.status(403).json({ error: '只有上传者或管理员可以删除' });
@@ -465,10 +476,10 @@ r.delete('/videos/:id', requireUser, async (req, res) => {
   catch (e) { return res.status(500).json({ error: '删除失败：' + (e.message || '未知错误') }); }
   const failed = await cleanupVideoFiles(v, plan);
   res.json({ ok: true, failedCleanup: failed });
-});
+}));
 
 /** 批量删除：与单条共用级联逻辑，全量预检后才动手，不存在「删一半」 */
-r.post('/videos/bulk-delete', requireUser, async (req, res) => {
+r.post('/videos/bulk-delete', requireUser, asyncRoute(async (req, res) => {
   const ids = normalizeIds(req.body?.ids);
   if (!ids.length) return res.status(400).json({ error: '未选择视频' });
   if (ids.length > MAX_BULK) return res.status(400).json({ error: `单次最多删除 ${MAX_BULK} 条` });
@@ -486,7 +497,7 @@ r.post('/videos/bulk-delete', requireUser, async (req, res) => {
     failedCleanup.push(...fails.map(f => `${rows[i].id}: ${f}`));
   }
   res.json({ ok: true, count: rows.length, failedCleanup });
-});
+}));
 
 // 批量评分 / 批量改状态（统一去重、上限与真实变更数）
 r.post('/videos/bulk-rate', requireUser, (req, res) => {
@@ -554,7 +565,7 @@ r.post('/videos/bulk-tags', requireUser, (req, res) => {
 });
 
 /** 单条素材立即体检（详情页按钮） */
-r.post('/videos/:id/qc', requireUser, async (req, res) => {
+r.post('/videos/:id/qc', requireUser, asyncRoute(async (req, res) => {
   try {
     const row = db.prepare('SELECT space FROM videos WHERE id = ?').get(req.params.id);
     if (row?.space === 'library') return res.status(400).json({ error: '素材库资料不参与投放体检（只有每日选片的素材需要）' });
@@ -565,7 +576,7 @@ r.post('/videos/:id/qc', requireUser, async (req, res) => {
   } catch (e) {
     res.status(500).json({ error: e.message || '体检失败' });
   }
-});
+}));
 
 /** 批量体检：把选中的每日选片素材重新排队，素材库条目明确跳过 */
 r.post('/videos/bulk-qc', requireUser, (req, res) => {

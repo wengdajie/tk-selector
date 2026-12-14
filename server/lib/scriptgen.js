@@ -15,7 +15,7 @@ const { uuid } = require('./util');
 const FRAME_W = 720;
 
 function grabFrame(file, atSec, outAbs, timeout = 30_000) {
-  return new Promise((resolve, reject) => {
+  return ffspawn.withSlot(() => new Promise((resolve, reject) => {
     const { file: bin, args } = ffspawn.ffmpegCmd([
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-ss', String(Math.max(0, atSec).toFixed(2)),
@@ -26,7 +26,7 @@ function grabFrame(file, atSec, outAbs, timeout = 30_000) {
       outAbs,
     ], { withThreads: false });
     execFile(bin, args, { timeout, windowsHide: true }, err => (err ? reject(err) : resolve(outAbs)));
-  });
+  }));
 }
 
 /** 抽 N 帧（避开首尾），返回 [{t, sec, abs, path}]
@@ -168,15 +168,10 @@ const updFail = db.prepare("UPDATE scripts SET status='failed', error=?, updated
 const updRunning = db.prepare("UPDATE scripts SET status='running', updated_at=? WHERE id=?");
 
 let active = 0;
-const MAX_ACTIVE = 2;          // 同时最多几个模型调用
-const SLOT_WAIT_MS = 1200;     // 占不到坑时隔多久再看一眼
-const SLOT_MAX_WAIT = 250;     // 最多排多久（约 5 分钟），防止永久挂起
-
-/** 真排队：占不到坑持续等待（旧实现只 sleep 一次，批量会把并发打爆） */
+const waiting = [];
 async function waitSlot() {
-  for (let i = 0; i < SLOT_MAX_WAIT && active >= MAX_ACTIVE; i++) {
-    await new Promise(r => setTimeout(r, SLOT_WAIT_MS));
-  }
+  if (active < 2) active++;
+  else await new Promise(resolve => waiting.push(resolve));
 }
 
 /** 服务重启恢复：重启时还在 pending/running 的任务已经没有进程在跑，
@@ -200,17 +195,15 @@ function createJob(video, userId) {
   const now = Date.now();
   ins.run({ id, video_id: video.id, model: settings.getAi().model, frames: '', created_by: userId, t: now });
   const row = db.prepare('SELECT * FROM scripts WHERE id = ?').get(id);
-  runJob(id, video).catch(() => {});
+  runJob(id, video).catch(e => console.warn('[script] 任务结束', id, e.message));
   return row;
 }
 
 async function runJob(id, video) {
   await waitSlot();
-  // 排队期间任务可能已被删除
-  if (!db.prepare('SELECT 1 FROM scripts WHERE id = ?').get(id)) return null;
-  active++;
-  updRunning.run(Date.now(), id);
   try {
+    if (!db.prepare('SELECT 1 FROM scripts WHERE id = ?').get(id)) return null;
+    updRunning.run(Date.now(), id);
     // 帧目录用脚本自己的 id：两条脚本（原拆 + 重拆）共用视频 id 目录会互相覆盖
     const frames = await extractFrames(video, settings.getAi().frames, 's-' + id);
     db.prepare('UPDATE scripts SET frames = ? WHERE id = ?')
@@ -231,10 +224,10 @@ async function runJob(id, video) {
   } catch (e) {
     const msg = String(e.message || '拆解失败').slice(0, 400);
     updFail.run(msg, Date.now(), id);
-    console.warn('[script] 失败:', id, msg);
     throw e;
   } finally {
-    active--;
+    if (waiting.length) waiting.shift()();
+    else active--;
   }
 }
 
@@ -247,7 +240,7 @@ function restart(scriptId) {
   const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(row.video_id);
   if (!v) return null;
   db.prepare("UPDATE scripts SET status='running', error='', updated_at=? WHERE id=?").run(Date.now(), row.id);
-  runJob(row.id, v).catch(() => {});
+  runJob(row.id, v).catch(e => console.warn('[script] 重试结束', row.id, e.message));
   return db.prepare('SELECT * FROM scripts WHERE id = ?').get(row.id);
 }
 

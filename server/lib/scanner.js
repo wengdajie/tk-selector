@@ -79,6 +79,12 @@ async function scanNow({ reason = 'manual', uploaderId = null } = {}) {
         if (prev && prev.size === stat.size && prev.mtime === Math.floor(stat.mtimeMs)) {
           continue; // 未变化，跳过
         }
+        // 文件刚落盘时稍等片刻，避免读入正在传输的半成品。
+        if (Date.now() - stat.mtimeMs < 5000) {
+          await new Promise(resolve => setTimeout(resolve, 800));
+          const after = await fs.promises.stat(file);
+          if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) continue;
+        }
         const rel = path.relative(config.scanDir, file);
         const shootDate = parseDateFromPath(rel, stat.mtimeMs);
         const { video, duplicate } = await ingest({
