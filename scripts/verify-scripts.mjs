@@ -1858,6 +1858,38 @@ if (doneJob) {
   ok(typeof dash.data.range.downloadRefs === 'number' && dash.data.range.downloadRefs >= 1,
     '区间内统计到「不同视频」去重数（成本按条算）', String(dash.data.range.downloadRefs));
 
+  // v1.23.5：自定义统计时间（起止含首尾，非法/倒挂要 fail loud）
+  const dayStr = d => {
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  };
+  const nowD = new Date();
+  const todayS = dayStr(nowD);
+  const yestS = dayStr(new Date(nowD.getTime() - 86400000));
+  const cToday = await call(`/dashboard?since=${todayS}&until=${todayS}`, { uid });
+  ok(cToday.status === 200 && cToday.data.range?.custom === true, '自定义时间范围生效',
+    JSON.stringify({ status: cToday.status, custom: cToday.data?.range?.custom }));
+  ok((cToday.data.trend || []).length === 1 && cToday.data.trend[0].date === todayS,
+    '自定义单日区间 trend 只含所选日期', JSON.stringify(cToday.data?.trend?.map(t => t.date)));
+  ok(cToday.data.range.sinceDate === todayS && cToday.data.range.untilDate === todayS,
+    '自定义区间回显起止日期',
+    JSON.stringify({ s: cToday.data?.range?.sinceDate, u: cToday.data?.range?.untilDate }));
+  ok((cToday.data.downloadStats || []).some(x => x.id === uid && x.ai >= 1),
+    '自定义区间统计到刚下载的 AI 成片');
+
+  const cTwo = await call(`/dashboard?since=${yestS}&until=${todayS}`, { uid });
+  ok((cTwo.data.trend || []).length === 2, '自定义两天区间 trend 长度 2',
+    JSON.stringify(cTwo.data?.trend?.map(t => t.date)));
+  const cAncient = await call('/dashboard?since=2020-01-01&until=2020-01-02', { uid });
+  ok(cAncient.data.range?.uploads === 0 && (cAncient.data.trend || []).length === 2,
+    '很早的自定义区间无上传（上界生效）',
+    JSON.stringify({ up: cAncient.data?.range?.uploads, n: cAncient.data?.trend?.length }));
+
+  const cBad = await call('/dashboard?since=2026-13-40&until=2026-12-14', { uid });
+  ok(cBad.status === 400, '非法日期返回 400 而不是静默回落', String(cBad.status));
+  const cRev = await call(`/dashboard?since=${todayS}&until=${yestS}`, { uid });
+  ok(cRev.status === 400, '起止倒挂返回 400', String(cRev.status));
+
   const delJob = await call(`/aivideo/jobs/${doneJob.id}`, { method: 'DELETE', uid });
   ok(delJob.status === 200, '删除历史成片', JSON.stringify(delJob.data));
   const afterList = await call('/aivideo/jobs?limit=50', { uid });

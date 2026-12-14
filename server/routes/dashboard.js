@@ -22,24 +22,58 @@ function startOfDay(back = 0) {
   return d.getTime() - back * DAY;
 }
 
+/** 解析 YYYY-MM-DD → 当日 00:00 本地时间戳；非法返回 null */
+function parseDay(str) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || ''));
+  if (!m) return null;
+  const y = +m[1], mo = +m[2], d = +m[3];
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  dt.setHours(0, 0, 0, 0);
+  return dt.getTime();
+}
+
 const one = (sql, ...p) => db.prepare(sql).get(...p)?.c || 0;
 const val = (sql, ...p) => db.prepare(sql).get(...p)?.v || 0;
 
-/** 按天分组的计数，返回 map */
-function byDay(sql, sinceTs) {
+/** 按天分组的计数，返回 map（可带额外参数，如自定义区间的 until） */
+function byDay(sql, sinceTs, ...rest) {
   const map = new Map();
-  for (const row of db.prepare(sql).all(sinceTs)) map.set(row.d, row.c);
+  for (const row of db.prepare(sql).all(sinceTs, ...rest)) map.set(row.d, row.c);
   return map;
 }
 
 r.get('/dashboard', requireUser, (req, res) => {
-  const days = Math.min(60, Math.max(7, Number(req.query.days) || 14));
+  let days = Math.min(60, Math.max(7, Number(req.query.days) || 14));
   const today = ymd();
   const sot = startOfDay(0);
   const week = startOfDay(6);
   const prevWeek = startOfDay(13);
   const month = startOfDay(29);
-  const since = startOfDay(days - 1);
+  let since = startOfDay(days - 1);
+
+  // 自定义时间范围：since / until 都是 YYYY-MM-DD（含首尾）。给了任一个就按自定义处理。
+  // 非法或倒挂直接 400，不静默回落到固定天数（避免用户以为在看自定义区间其实是默认值）。
+  const sinceParam = String(req.query.since || '').trim();
+  const untilParam = String(req.query.until || '').trim();
+  let untilExclusive = null;   // 排他上界（结束日次日 00:00）；null = 到现在，不限制
+  if (sinceParam || untilParam) {
+    const s = parseDay(sinceParam);
+    const e = parseDay(untilParam);
+    if (!s || !e) return res.status(400).json({ error: '日期格式需为 YYYY-MM-DD' });
+    if (e < s) return res.status(400).json({ error: '结束日期不能早于开始日期' });
+    const span = Math.round((e - s) / DAY) + 1;
+    if (span > 366) return res.status(400).json({ error: '自定义范围最多 366 天' });
+    days = span;
+    since = s;
+    untilExclusive = e + DAY;
+  }
+  // SQL 片段：位置参数用 ?，命名参数用 @until
+  const untilClause = col => (untilExclusive ? ` AND ${col} < ?` : '');
+  const untilNamed = col => (untilExclusive ? ` AND ${col} < @until` : '');
+  const untilArg = () => (untilExclusive ? [untilExclusive] : []);
+  const named = { since };
+  if (untilExclusive) named.until = untilExclusive;
 
   // 拍摄人员筛选：只影响「区间上传 / 该人素材下载 / 上传明细」，不影响团队与 AI 成片
   const uploaderId = String(req.query.uploaderId || '').trim() || null;
@@ -78,29 +112,29 @@ r.get('/dashboard', requireUser, (req, res) => {
   const aiDownloadsTotal = one('SELECT COUNT(*) c FROM ai_downloads');
   const aiDownloadsToday = one('SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?', sot);
   const aiDownloadsWeek = one('SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?', week);
-  const aiDownloadsRange = one('SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?', since);
+  const aiDownloadsRange = one(`SELECT COUNT(*) c FROM ai_downloads WHERE created_at >= ?${untilClause('created_at')}`, since, ...untilArg());
 
-  // ---- 区间内（受 days 与拍摄人员筛选影响）----
-  const rangeUploads = one(`SELECT COUNT(*) c FROM videos WHERE created_at >= ?${upSql}`, since, ...upArgs);
-  const rangePicked = one(`SELECT COUNT(*) c FROM videos WHERE created_at >= ? AND status = 'picked'${upSql}`, since, ...upArgs);
+  // ---- 区间内（受 days / 自定义时间 与拍摄人员筛选影响）----
+  const rangeUploads = one(`SELECT COUNT(*) c FROM videos WHERE created_at >= ?${upSql}${untilClause('created_at')}`, since, ...upArgs, ...untilArg());
+  const rangePicked = one(`SELECT COUNT(*) c FROM videos WHERE created_at >= ? AND status = 'picked'${upSql}${untilClause('created_at')}`, since, ...upArgs, ...untilArg());
   const rangeDlVideo = one(`
     SELECT COUNT(*) c FROM downloads d
     ${uploaderId ? 'JOIN videos v ON v.id = d.video_id' : ''}
-    WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}
-  `, since, ...upArgs);
+    WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}${untilClause('d.created_at')}
+  `, since, ...upArgs, ...untilArg());
   const rangeDlVideos = one(`
     SELECT COUNT(DISTINCT d.video_id) c FROM downloads d
     ${uploaderId ? 'JOIN videos v ON v.id = d.video_id' : ''}
-    WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}
-  `, since, ...upArgs);
-  const rangeStorage = Number(val(`SELECT COALESCE(SUM(size),0) v FROM videos WHERE created_at >= ?${upSql}`, since, ...upArgs));
+    WHERE d.created_at >= ?${uploaderId ? ' AND v.uploader_id = ?' : ''}${untilClause('d.created_at')}
+  `, since, ...upArgs, ...untilArg());
+  const rangeStorage = Number(val(`SELECT COALESCE(SUM(size),0) v FROM videos WHERE created_at >= ?${upSql}${untilClause('created_at')}`, since, ...upArgs, ...untilArg()));
   // 区间内被下载过的「不同视频」总数（全局去重，成本核算按条算时用这个）
   const rangeDlRefs = one(`
     SELECT COUNT(DISTINCT ref) c FROM (
-      SELECT video_id AS ref FROM downloads WHERE created_at >= ?
+      SELECT video_id AS ref FROM downloads WHERE created_at >= ?${untilClause('created_at')}
       UNION ALL
-      SELECT job_id AS ref FROM ai_downloads WHERE created_at >= ?
-    )`, since, since);
+      SELECT job_id AS ref FROM ai_downloads WHERE created_at >= ?${untilClause('created_at')}
+    )`, since, ...untilArg(), since, ...untilArg());
 
   const ratedCount = one('SELECT COUNT(*) c FROM videos WHERE rating > 0');
   const avgRating = Number(val('SELECT ROUND(AVG(rating),2) v FROM videos WHERE rating > 0'));
@@ -130,19 +164,20 @@ r.get('/dashboard', requireUser, (req, res) => {
 
   // ---------- 趋势 ----------
   const upMap = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
-                       FROM videos WHERE created_at >= ? GROUP BY d`, since);
+                       FROM videos WHERE created_at >= ?${untilClause('created_at')} GROUP BY d`, since, ...untilArg());
   const cmMap = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
-                       FROM comments WHERE created_at >= ? GROUP BY d`, since);
+                       FROM comments WHERE created_at >= ?${untilClause('created_at')} GROUP BY d`, since, ...untilArg());
   const dlMap2 = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
-                       FROM downloads WHERE created_at >= ? GROUP BY d`, since);
+                       FROM downloads WHERE created_at >= ?${untilClause('created_at')} GROUP BY d`, since, ...untilArg());
   const aiDlMap = byDay(`SELECT date(created_at/1000,'unixepoch','localtime') d, COUNT(*) c
-                       FROM ai_downloads WHERE created_at >= ? GROUP BY d`, since);
+                       FROM ai_downloads WHERE created_at >= ?${untilClause('created_at')} GROUP BY d`, since, ...untilArg());
   const dnMap = byDay(`SELECT date(updated_at/1000,'unixepoch','localtime') d, COUNT(*) c
-                       FROM requests WHERE status='done' AND updated_at >= ? GROUP BY d`, since);
+                       FROM requests WHERE status='done' AND updated_at >= ?${untilClause('updated_at')} GROUP BY d`, since, ...untilArg());
 
+  // 固定天数：从 days-1 天前到今天；自定义：从 since 到 until，都按时间升序
   const trend = [];
-  for (let i = days - 1; i >= 0; i--) {
-    const d = dayKey(startOfDay(i));
+  for (let i = 0; i < days; i++) {
+    const d = dayKey(since + i * DAY);
     trend.push({
       date: d,
       uploads: upMap.get(d) || 0,
@@ -201,17 +236,17 @@ r.get('/dashboard', requireUser, (req, res) => {
            COALESCE(SUM(v.size), 0) AS bytes,
            COALESCE(SUM(v.duration), 0) AS duration
     FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
-    WHERE v.created_at >= @since
+    WHERE v.created_at >= @since${untilNamed('v.created_at')}
     GROUP BY v.uploader_id
     ORDER BY uploads DESC, bytes DESC
     LIMIT 30
-  `).all({ since });
+  `).all(named);
   const dlRows = db.prepare(`
     SELECT v.uploader_id AS id, COUNT(*) AS downloads, COUNT(DISTINCT d.video_id) AS downloaded
     FROM downloads d JOIN videos v ON v.id = d.video_id
-    WHERE d.created_at >= @since AND v.created_at >= @since
+    WHERE d.created_at >= @since AND v.created_at >= @since${untilNamed('d.created_at')}
     GROUP BY v.uploader_id
-  `).all({ since });
+  `).all(named);
   const dlMap = new Map(dlRows.map(x => [x.id, x]));
   const uploaderStats = upRows.map(x => ({
     ...x,
@@ -219,7 +254,7 @@ r.get('/dashboard', requireUser, (req, res) => {
     downloaded: dlMap.get(x.id)?.downloaded || 0,
   }));
 
-  const aiJobsRange = one("SELECT COUNT(*) c FROM ai_video_jobs WHERE status='succeeded' AND created_at >= ?", since);
+  const aiJobsRange = one(`SELECT COUNT(*) c FROM ai_video_jobs WHERE status='succeeded' AND created_at >= ?${untilClause('created_at')}`, since, ...untilArg());
 
   // ---------- 运营下载明细（区间内按人算，素材 / AI 分开，用来核成本）----------
   // downloads 与 ai_downloads 是两张表，UNION ALL 后一次聚合；COUNT(DISTINCT ref) 给「下了多少条不同的片子」
@@ -232,13 +267,13 @@ r.get('/dashboard', requireUser, (req, res) => {
            MAX(at) AS lastAt
     FROM (
       SELECT user_id AS uid, 0 AS is_ai, video_id AS ref, created_at AS at
-        FROM downloads WHERE created_at >= @since
+        FROM downloads WHERE created_at >= @since${untilNamed('created_at')}
       UNION ALL
       SELECT user_id AS uid, 1 AS is_ai, job_id AS ref, created_at AS at
-        FROM ai_downloads WHERE created_at >= @since
+        FROM ai_downloads WHERE created_at >= @since${untilNamed('created_at')}
     )
     GROUP BY uid
-  `).all({ since });
+  `).all(named);
   const dlAggMap = new Map(dlAgg.map(x => [x.uid, x]));
   const allUsers = db.prepare('SELECT id, name, color, role FROM users WHERE active = 1 ORDER BY created_at').all();
   const downloadStats = allUsers
@@ -324,10 +359,14 @@ r.get('/dashboard', requireUser, (req, res) => {
     team,
     activity,
     mine,
-    // 区间统计（受 days + 拍摄人员筛选影响）
+    // 区间统计（受 days / 自定义时间 + 拍摄人员筛选影响）
     range: {
       days,
       since,
+      until: untilExclusive ? untilExclusive - DAY : null,
+      sinceDate: dayKey(since),
+      untilDate: untilExclusive ? dayKey(untilExclusive - DAY) : dayKey(Date.now()),
+      custom: !!untilExclusive,
       uploaderId,
       uploads: rangeUploads,
       picked: rangePicked,

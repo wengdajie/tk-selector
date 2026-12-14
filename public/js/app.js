@@ -73,7 +73,9 @@ const S = {
   cardCache: null,    // id → DOM 节点，筛选时复用，避免整块重建
   stats: null,
   dash: null,
-  dashDays: 14,        // 仪表盘时间范围
+  dashDays: 14,        // 仪表盘时间范围：数字 或 'custom'
+  dashSince: '',       // 自定义起始日 YYYY-MM-DD
+  dashUntil: '',       // 自定义结束日 YYYY-MM-DD（含）
   dashUploader: '',    // 仪表盘拍摄人员筛选
   requests: [],
   reqCounts: {},
@@ -677,6 +679,13 @@ async function reload() {
 }
 
 /* ========================= 仪表盘 ========================= */
+/** 相对今天的日期串（本地时区），用于自定义时间范围的默认值与 max 限制 */
+function dashOffsetDay(offset) {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  return ymd(d);
+}
+
 let dashReqSeq = 0;
 async function loadDashboard() {
   const view = $('#view');
@@ -684,7 +693,13 @@ async function loadDashboard() {
   if (same) view.classList.add('is-refreshing');
   else view.replaceChildren(skeleton(6));
 
-  const p = new URLSearchParams({ days: String(S.dashDays || 14) });
+  const p = new URLSearchParams();
+  if (S.dashDays === 'custom') {
+    p.set('since', S.dashSince || dashOffsetDay(-29));
+    p.set('until', S.dashUntil || dashOffsetDay(0));
+  } else {
+    p.set('days', String(S.dashDays || 14));
+  }
   if (S.dashUploader) p.set('uploaderId', S.dashUploader);
   const seq = ++dashReqSeq;
   try {
@@ -838,19 +853,67 @@ function renderDashboard(d) {
     : null;
   if (upSel) upSel.value = S.dashUploader;
 
+  // 自定义时间：两个 date 输入，默认最近 30 天；起止倒挂或缺一个就直接纠正，不把 400 抛给用户
+  const isCustom = S.dashDays === 'custom';
+  const maxDay = dashOffsetDay(0);
+  const sinceInput = el('input', {
+    type: 'date', class: 'dash-date', value: S.dashSince || '', max: maxDay, title: '起始日期',
+    onchange: e => {
+      const v = e.target.value;
+      if (!v) { e.target.value = S.dashSince; return; }
+      if (S.dashUntil && v > S.dashUntil) {
+        e.target.value = S.dashSince;
+        return toast('起始日期不能晚于结束日期', 'err');
+      }
+      S.dashSince = v;
+      loadDashboard();
+    },
+  });
+  const untilInput = el('input', {
+    type: 'date', class: 'dash-date', value: S.dashUntil || '', max: maxDay, title: '结束日期（含当天）',
+    onchange: e => {
+      const v = e.target.value;
+      if (!v) { e.target.value = S.dashUntil; return; }
+      if (S.dashSince && v < S.dashSince) {
+        e.target.value = S.dashUntil;
+        return toast('结束日期不能早于起始日期', 'err');
+      }
+      S.dashUntil = v;
+      loadDashboard();
+    },
+  });
+
+  const rangeHint = d.range?.custom
+    ? `${d.range.sinceDate} ~ ${d.range.untilDate} · 上传 ${d.range.uploads} 条 · 素材下载 ${d.range.downloadVideo} 次 · AI ${d.range.downloadAi} 次`
+    : (d.range?.uploaderId
+      ? `区间上传 ${d.range.uploads} 条 · 素材被下载 ${d.range.downloadVideo} 次`
+      : `区间上传 ${d.range?.uploads ?? 0} 条 · 素材被下载 ${d.range?.downloadVideo ?? 0} 次 · AI 成片下载 ${d.range?.downloadAi ?? 0} 次`);
+
   root.append(el('div', { class: 'dash-filter' },
     el('span', { class: 'dash-filter-lbl' }, '统计范围'),
     el('div', { class: 'seg' },
       ...[7, 14, 30, 60].map(n => el('button', {
         class: S.dashDays === n ? 'on' : '', type: 'button',
         onclick: () => { S.dashDays = n; loadDashboard(); },
-      }, `${n} 天`))),
+      }, `${n} 天`)),
+      el('button', {
+        class: isCustom ? 'on' : '', type: 'button', title: '选一个起止日期区间',
+        onclick: () => {
+          if (!isCustom) {
+            S.dashSince = dashOffsetDay(-29);
+            S.dashUntil = dashOffsetDay(0);
+          }
+          S.dashDays = 'custom';
+          loadDashboard();
+        },
+      }, '自定义'),
+    ),
+    isCustom ? el('div', { class: 'dash-custom' },
+      sinceInput, el('span', { class: 'dash-date-sep' }, '至'), untilInput,
+    ) : null,
     upSel,
     el('span', { style: { flex: 1 } }),
-    el('span', { class: 'dash-filter-hint' },
-      d.range?.uploaderId
-        ? `区间上传 ${d.range.uploads} 条 · 素材被下载 ${d.range.downloadVideo} 次`
-        : `区间上传 ${d.range?.uploads ?? 0} 条 · 素材被下载 ${d.range?.downloadVideo ?? 0} 次 · AI 成片下载 ${d.range?.downloadAi ?? 0} 次`),
+    el('span', { class: 'dash-filter-hint' }, rangeHint),
   ));
 
   // ---- KPI ----
