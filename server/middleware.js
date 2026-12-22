@@ -5,7 +5,7 @@ const mediaauth = require('./lib/mediaauth');
 const session = require('./lib/session');
 
 // URL 签名只允许媒体和导出读取，不能用于登录续期、查询设置或写入。
-const mediaPath = /^\/(?:videos\/[^/]+\/(?:stream|play)|scripts\/[^/]+\/frames\/\d+|requests\/img\/[^/]+|aivideo\/(?:refs\/[^/]+|jobs\/[^/]+\/(?:file|cover))|downloads\/[^/]+\/file|export\.csv|stats\/members\.csv)$/;
+const mediaPath = /^\/(?:videos\/[^/]+\/(?:stream|play)|scripts\/[^/]+\/frames\/\d+|requests\/img\/[^/]+|props\/img\/[^/]+|aivideo\/(?:refs\/[^/]+|jobs\/[^/]+\/(?:file|cover))|downloads\/[^/]+\/file|export\.csv|stats\/members\.csv)$/;
 
 function requireUser(req, res, next) {
   const claimed = req.get('x-user-id');

@@ -1830,6 +1830,65 @@ ok(imgGet.status === 200 && (imgGet.headers.get('content-type') || '').includes(
   '需求参考图可访问', String(imgGet.status));
 await call('/requests/' + reqNew.data.request.id, { method: 'DELETE', uid });
 
+// ---- 拍摄道具登记（v1.25.0）----
+const propImgFd = new FormData();
+propImgFd.append('file', new Blob([PNG_1PX], { type: 'image/png' }), 'prop.png');
+const propImgRes = await fetch(BASE + '/api/props/upload', { method: 'POST', headers: { 'x-user-id': uid }, body: propImgFd });
+const propImg = await propImgRes.json().catch(() => ({}));
+ok(propImgRes.ok && !!propImg.name, '道具照片上传', `${propImgRes.status} ${propImg.error || ''}`);
+const propGetImg = await fetch(`${BASE}/api/props/img/${encodeURIComponent(propImg.name)}?t=${mediaToken}`);
+ok(propGetImg.status === 200 && (propGetImg.headers.get('content-type') || '').includes('image'),
+  '道具照片可访问（签名令牌放行）', String(propGetImg.status));
+
+const propNew = await call('/props', {
+  method: 'POST', uid,
+  body: {
+    name: '透明分格收纳盒', category: '手持道具', quantity: 3, location: '仓库 A 架第 2 层',
+    status: 'available', tags: '收纳,厨房', note: '轻拿轻放', images: [propImg.name, '不存在.png'],
+  },
+});
+ok(propNew.status === 201, '登记道具', String(propNew.status) + ' ' + (propNew.data.error || ''));
+const propId = propNew.data.prop?.id;
+const propImgs = (() => { try { return JSON.parse(propNew.data.prop?.images || '[]'); } catch { return []; } })();
+ok(propImgs.length === 1 && propImgs[0] === propImg.name, '道具照片只保留真实存在的文件', JSON.stringify(propImgs));
+ok(propNew.data.prop?.category === '手持道具' && propNew.data.prop?.quantity === 3,
+  '道具分类与数量正确落库', JSON.stringify({ c: propNew.data.prop?.category, q: propNew.data.prop?.quantity }));
+
+const propList = await call('/props?status=available&category=手持道具', { uid });
+ok(propList.status === 200 && (propList.data.items || []).some(p => p.id === propId),
+  '道具列表按状态+分类筛选', String(propList.status));
+ok((propList.data.counts || {}).available >= 1 && Array.isArray(propList.data.categories),
+  '道具列表返回状态计数与分类 facet', JSON.stringify(propList.data.counts));
+const propSearch = await call('/props?q=收纳盒', { uid });
+ok((propSearch.data.items || []).some(p => p.id === propId), '道具按名称搜索', String(propSearch.status));
+const propBadStatus = await call('/props?status=bogus', { uid });
+ok(propBadStatus.status === 400, '非法状态筛选返回 400', String(propBadStatus.status));
+
+const propDetail = await call('/props/' + propId, { uid });
+ok(propDetail.status === 200 && propDetail.data.prop?.name === '透明分格收纳盒', '道具详情', String(propDetail.status));
+const propPatched = await call('/props/' + propId, { method: 'PATCH', uid, body: { status: 'in_use', quantity: 2 } });
+ok(propPatched.status === 200 && propPatched.data.prop?.status === 'in_use'
+  && propPatched.data.prop?.quantity === 2, '编辑道具状态/数量', String(propPatched.status));
+const statsProps = await call('/stats', { uid });
+ok((statsProps.data.props || 0) >= 1, 'stats 返回道具数量', String(statsProps.data.props));
+
+// 权限：另一个普通用户不能改/删别人的道具
+const propOtherReg = await call('/register', {
+  method: 'POST',
+  body: { name: '道具旁人', role: 'ops', password: 'prop12345' },
+});
+const propOtherUid = propOtherReg.data.user?.id;
+if (propOtherUid) {
+  const denyPatch = await call('/props/' + propId, { method: 'PATCH', uid: propOtherUid, body: { name: '篡改' } });
+  ok(denyPatch.status === 403, '非登记人不能改道具', String(denyPatch.status));
+  const denyDel = await call('/props/' + propId, { method: 'DELETE', uid: propOtherUid });
+  ok(denyDel.status === 403, '非登记人不能删道具', String(denyDel.status));
+}
+const propDel = await call('/props/' + propId, { method: 'DELETE', uid });
+ok(propDel.status === 200, '登记人删除道具', String(propDel.status));
+const propGone = await call('/props/' + propId, { uid });
+ok(propGone.status === 404, '删除后详情 404', String(propGone.status));
+
 // AI 成片：下载记账 + 删除
 const aivList = await call('/aivideo/jobs?limit=50', { uid });
 const doneJob = (aivList.data.items || []).find(j => j.status === 'succeeded' && j.hasFile);

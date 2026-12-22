@@ -34,6 +34,7 @@ r.get('/stats', requireUser, (req, res) => {
     commentsTotal: one('SELECT COUNT(*) c FROM comments'),
     scripts: one('SELECT COUNT(*) c FROM scripts'),
     scriptsDone: one("SELECT COUNT(*) c FROM scripts WHERE status='done'"),
+    props: one('SELECT COUNT(*) c FROM props'),
     rated: one('SELECT COUNT(*) c FROM videos WHERE rating > 0'),
     avgRating: db.prepare('SELECT ROUND(AVG(rating),1) v FROM videos WHERE rating > 0').get()?.v || 0,
     starred5: one('SELECT COUNT(*) c FROM videos WHERE rating = 5'),

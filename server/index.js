@@ -92,6 +92,7 @@ app.use('/api', require('./routes/videos'));
 app.use('/api', require('./routes/comments'));
 app.use('/api', require('./routes/downloads'));
 app.use('/api', require('./routes/requests'));
+app.use('/api', require('./routes/props'));
 app.use('/api', require('./routes/stats'));
 app.use('/api', require('./routes/dashboard'));
 app.use('/api', require('./routes/scripts'));

@@ -226,6 +226,48 @@ export function requestCard(q, { me, onOpen, onClaim }) {
   );
 }
 
+const PROP_STATUS_LABEL = {
+  available: '在库', in_use: '使用中', damaged: '损坏', missing: '遗失',
+};
+
+export function propCard(p, { me, onOpen }) {
+  let imgs = [];
+  try { imgs = JSON.parse(p.images || '[]'); } catch { /* ignore */ }
+  const cover = imgs[0];
+  const statusLabel = PROP_STATUS_LABEL[p.status] || p.status;
+  return el('article', {
+    class: 'prop',
+    onclick: () => onOpen?.(p),
+  },
+    cover
+      ? el('div', { class: 'prop-cover' },
+          el('img', { src: mediaUrl(`/api/props/img/${encodeURIComponent(cover)}`), alt: '', loading: 'lazy', decoding: 'async' }),
+          el('span', { class: `pill prop-st st-${p.status}` }, statusLabel),
+          imgs.length > 1 ? el('span', { class: 'prop-nimg' }, `▣ ${imgs.length}`) : null,
+        )
+      : el('div', { class: 'prop-cover prop-cover-ph' },
+          el('span', { class: 'ph-ico' }, '▣'),
+          el('span', { class: `pill prop-st st-${p.status}` }, statusLabel),
+        ),
+    el('div', { class: 'prop-body' },
+      el('div', { class: 'prop-top' },
+        el('h3', { class: 'prop-title' }, p.name),
+        el('span', { class: 'prop-cat' }, p.category || '其他'),
+      ),
+      el('div', { class: 'prop-meta' },
+        el('span', { class: 'pill' }, `× ${p.quantity}`),
+        p.location ? el('span', { class: 'pill' }, `⌖ ${p.location}`) : null,
+      ),
+      p.note ? el('p', { class: 'prop-note' }, p.note) : null,
+      el('div', { class: 'prop-foot' },
+        avatarMini(p.creator_name, p.creator_color),
+        el('span', {}, p.creator_name || '—'),
+        el('span', { class: 'tm' }, timeAgo(p.created_at)),
+      ),
+    ),
+  );
+}
+
 export function downloadBatch(batch, { onOpenVideo }) {
   const first = batch[0];
   return el('section', { class: 'batch' },

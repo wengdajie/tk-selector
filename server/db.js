@@ -170,6 +170,24 @@ CREATE INDEX IF NOT EXISTS idx_downloads_time ON downloads(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_downloads_time ON ai_downloads(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_videos_uploader ON videos(uploader_id, created_at DESC);
 
+-- v1.25.0：拍摄道具登记（团队共用，登记谁保管/在哪/状态）
+CREATE TABLE IF NOT EXISTS props (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,                       -- 道具名称
+  category    TEXT NOT NULL DEFAULT '其他',         -- 分类：服装/化妆/布景/手持/食品/其他
+  quantity    INTEGER NOT NULL DEFAULT 1,          -- 数量
+  location    TEXT NOT NULL DEFAULT '',            -- 存放位置
+  status      TEXT NOT NULL DEFAULT 'available',   -- available | in_use | damaged | missing
+  note        TEXT NOT NULL DEFAULT '',            -- 备注
+  tags        TEXT NOT NULL DEFAULT '',            -- 标签（逗号分隔）
+  images      TEXT NOT NULL DEFAULT '',            -- JSON 文件名数组
+  created_by  TEXT,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_props_status ON props(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_props_category ON props(category, created_at DESC);
+
 `);
 
 // ---------- 轻量迁移 ----------

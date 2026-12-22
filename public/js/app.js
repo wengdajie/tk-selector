@@ -4,7 +4,7 @@ import {
   fmtDate, timeAgo, dayLabel, ymd, avatar, avatarMini, emptyState, skeleton, debounce, initials,
   roleLabel, animateNumber, delta, shortDate, weekdayOf,
 } from './util.js';
-import { videoCard, videoRow, requestCard, downloadBatch, statCard, icon, starIcon, QC_LABELS, qcFlags } from './render.js';
+import { videoCard, videoRow, requestCard, propCard, downloadBatch, statCard, icon, starIcon, QC_LABELS, qcFlags } from './render.js';
 import { openFeed } from './feed.js';
 
 /** 手机端（触屏或窄屏）：点素材卡片直接进 TikTok 式竖滑播放器 */
@@ -80,6 +80,11 @@ const S = {
   requests: [],
   reqCounts: {},
   reqFilter: 'active',
+  props: [],
+  propCounts: {},
+  propCategories: [],
+  propFilter: 'all',
+  propCategory: 'all',
   members: [],
   scripts: [],
   scriptCounts: {},
@@ -97,6 +102,7 @@ const VIEW_META = {
   daily: { title: '每日选片', sub: '按日期、阶段和评分筛选拍摄素材' },
   library: { title: '素材库', sub: '浏览与复用团队素材' },
   requests: { title: '视频需求', sub: '运营发需求，拍摄认领交付' },
+  props: { title: '拍摄道具', sub: '登记团队共用的拍摄道具、存放位置与状态' },
   scripts: { title: '脚本库', sub: 'AI 把成片拆成钩子、分镜和口播稿' },
   aivideo: { title: 'AI 视频', sub: '首尾帧 + 参考素材，AI 直接出片（单条队列）' },
   records: { title: '下载记录', sub: '谁在什么时候拿走了哪条素材' },
@@ -426,10 +432,10 @@ function switchView(view, force = false) {
       if (current) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
-  const showSearch = ['daily', 'library', 'requests', 'scripts'].includes(view);
+  const showSearch = ['daily', 'library', 'requests', 'props', 'scripts'].includes(view);
   const searchBox = document.querySelector('.search');
   if (searchBox) searchBox.hidden = !showSearch;
-  $('#uploadBtn').style.display = ['dashboard', 'records', 'members', 'scripts', 'settings', 'aivideo'].includes(view) ? 'none' : '';
+  $('#uploadBtn').style.display = ['dashboard', 'records', 'members', 'scripts', 'settings', 'aivideo', 'props'].includes(view) ? 'none' : '';
   S.offset = 0;
   renderToolbar();
   reload();
@@ -446,6 +452,7 @@ function renderToolbar() {
     bar.append(renderFilterBar());
   }
   if (S.view === 'requests') bar.append(renderReqFilter());
+  if (S.view === 'props') bar.append(renderPropFilter());
   if (S.view === 'scripts') bar.append(renderScriptBar());
 }
 
@@ -635,6 +642,43 @@ function exportCurrent() {
 
 const REQ_FILTERS = [['active', '进行中'], ['open', '待认领'], ['done', '已完成'], ['all', '全部']];
 
+const PROP_FILTERS = [
+  ['all', '全部'], ['available', '在库'], ['in_use', '使用中'], ['damaged', '损坏'], ['missing', '遗失'],
+];
+const PROP_STATUS_LABEL = {
+  available: '在库', in_use: '使用中', damaged: '损坏', missing: '遗失',
+};
+
+function renderPropFilter() {
+  const bar = el('div', { class: 'filterbar' });
+  const seg = el('div', { class: 'seg' });
+  for (const [k, label] of PROP_FILTERS) {
+    seg.append(el('button', {
+      class: S.propFilter === k ? 'on' : '',
+      onclick: () => { S.propFilter = k; renderToolbar(); loadProps(); },
+    }, label));
+  }
+  bar.append(seg);
+
+  // 分类下拉（数据集里实际出现的分类）
+  if (S.propCategories.length) {
+    const sel = el('select', {
+      class: 'sortsel',
+      onchange: e => { S.propCategory = e.target.value; loadProps(); },
+    },
+      el('option', { value: 'all' }, '全部分类'),
+      ...S.propCategories.map(c => el('option', {
+        value: c.category,
+        ...(S.propCategory === c.category ? { selected: true } : {}),
+      }, `${c.category} (${c.count})`)),
+    );
+    bar.append(sel);
+  }
+  bar.append(el('div', { class: 'spacer' }));
+  bar.append(el('button', { class: 'btn btn-primary', onclick: () => openPropModal() }, '＋ 登记道具'));
+  return bar;
+}
+
 function renderReqFilter() {
   const bar = el('div', { class: 'filterbar' });
   const seg = el('div', { class: 'seg' });
@@ -687,6 +731,7 @@ async function reload() {
   if (S.view === 'dashboard') await loadDashboard();
   else if (S.view === 'daily' || S.view === 'library') await loadVideos();
   else if (S.view === 'requests') await loadRequests();
+  else if (S.view === 'props') await loadProps();
   else if (S.view === 'scripts') await loadScripts();
   else if (S.view === 'aivideo') await loadAiVideo();
   else if (S.view === 'records') await loadRecords();
@@ -2038,6 +2083,23 @@ async function loadRequests() {
   }
 }
 
+async function loadProps() {
+  $('#view').replaceChildren(skeleton(4));
+  try {
+    const p = new URLSearchParams();
+    if (S.propFilter !== 'all') p.set('status', S.propFilter);
+    if (S.propCategory !== 'all') p.set('category', S.propCategory);
+    if (S.q) p.set('q', S.q);
+    const data = await api('/props?' + p);
+    S.props = data.items;
+    S.propCounts = data.counts;
+    if (data.categories) S.propCategories = data.categories;
+    renderProps();
+  } catch (e) {
+    $('#view').replaceChildren(emptyState({ icon: '!', title: '加载失败', message: e.message }));
+  }
+}
+
 async function loadRecords() {
   $('#view').replaceChildren(skeleton(3));
   try {
@@ -3074,6 +3136,8 @@ async function refreshStats() {
     document.querySelector('[data-cnt="daily"]').textContent = s.dailyToday || '';
     document.querySelector('[data-cnt="library"]').textContent = s.library || '';
     document.querySelector('[data-cnt="requests"]').textContent = s.requestsOpen || '';
+    const propEl = document.querySelector('[data-cnt="props"]');
+    if (propEl) propEl.textContent = s.props || '';
     document.querySelector('[data-cnt="members"]').textContent = s.members || '';
     const scrEl = document.querySelector('[data-cnt="scripts"]');
     if (scrEl) scrEl.textContent = s.scripts || '';
@@ -3358,6 +3422,40 @@ function renderRequests() {
       me: S.user,
       onOpen: () => openRequestDetail(q.id),
       onClaim: () => claimRequest(q.id),
+    }));
+  }
+  view.append(grid);
+}
+
+/* ========================= 渲染：拍摄道具 ========================= */
+function renderProps() {
+  const view = $('#view');
+  view.innerHTML = '';
+
+  const c = S.propCounts || {};
+  const total = Object.values(c).reduce((a, b) => a + b, 0);
+  view.append(el('div', { class: 'stats' },
+    statCard('在库', c.available || 0, 'gn'),
+    statCard('使用中', c.in_use || 0, 'cy'),
+    statCard('损坏', c.damaged || 0, 'am'),
+    statCard('道具总数', total, ''),
+  ));
+
+  if (!S.props.length) {
+    view.append(emptyState({
+      icon: '▣',
+      title: S.q || S.propFilter !== 'all' || S.propCategory !== 'all' ? '没有匹配的道具' : '还没有登记道具',
+      message: '把团队共用的拍摄道具（服装、布景、手持道具等）登记进来，方便大家查找和保管',
+      action: el('button', { class: 'btn btn-primary', onclick: () => openPropModal() }, '＋ 登记第一件道具'),
+    }));
+    return;
+  }
+
+  const grid = el('div', { class: 'prop-grid' });
+  for (const p of S.props) {
+    grid.append(propCard(p, {
+      me: S.user,
+      onOpen: () => openPropDetail(p.id),
     }));
   }
   view.append(grid);
@@ -4335,6 +4433,170 @@ function openEditVideo(v) {
 }
 
 /* ========================= 需求 ========================= */
+const PROP_CATEGORIES = ['服装', '化妆', '布景', '手持道具', '食品', '数码', '其他'];
+
+/** 道具图片上传控件：返回 { imgs, node }，imgs 为 {name,url} 数组 */
+function propImagePicker(imgs = []) {
+  const wrap = el('div', { class: 'rq-imgs' });
+  const paint = () => {
+    wrap.replaceChildren(...[
+      ...imgs.map((im, i) => el('span', { class: 'rq-img' },
+        el('img', { src: mediaUrl(im.url), alt: '', loading: 'lazy' }),
+        el('button', {
+          class: 'aiv-x', type: 'button', title: '移除',
+          onclick: () => { imgs.splice(i, 1); paint(); },
+        }, '×'),
+      )),
+      imgs.length < 6
+        ? el('button', {
+            class: 'rq-img rq-img-add', type: 'button', title: '添加照片（最多 6 张）',
+            onclick: pick,
+          }, '＋')
+        : null,
+    ].filter(Boolean));
+  };
+  const pick = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+    input.multiple = true;
+    input.onchange = async () => {
+      const files = [...(input.files || [])].slice(0, 6 - imgs.length);
+      for (const f of files) {
+        if (f.size > 10 * 1024 * 1024) { toast(`${f.name} 超过 10MB`, 'err'); continue; }
+        const fd = new FormData();
+        fd.append('file', f);
+        try {
+          const r = await api('/props/upload', { method: 'POST', body: fd });
+          imgs.push({ name: r.name, url: r.url });
+          paint();
+        } catch (e) { toast(`${f.name} 上传失败：${e.message}`, 'err'); }
+      }
+    };
+    input.click();
+  };
+  paint();
+  return wrap;
+}
+
+function openPropModal(prop = null) {
+  const editing = !!prop;
+  const imgs = [];
+  if (prop) {
+    try { for (const n of (JSON.parse(prop.images || '[]') || [])) imgs.push({ name: n, url: `/api/props/img/${encodeURIComponent(n)}` }); }
+    catch { /* ignore */ }
+  }
+  const name = el('input', { type: 'text', placeholder: '例如：透明分格收纳盒 / 复古台灯', maxlength: 80, value: prop?.name || '' });
+  const category = el('select', {},
+    ...PROP_CATEGORIES.map(c => el('option', { value: c, ...(prop?.category === c ? { selected: true } : {}) }, c)));
+  const quantity = el('input', { type: 'number', min: '1', max: '9999', value: String(prop?.quantity ?? 1) });
+  const location = el('input', { type: 'text', placeholder: '例如：仓库 A 架第 2 层', maxlength: 120, value: prop?.location || '' });
+  const status = el('select', {},
+    ...PROP_FILTERS.filter(([k]) => k !== 'all').map(([k, label]) =>
+      el('option', { value: k, ...(prop?.status === k ? { selected: true } : {}) }, label)));
+  const tags = el('input', { type: 'text', placeholder: '用逗号分隔，例如：收纳,厨房', value: prop?.tags || '' });
+  const note = el('textarea', { placeholder: '保管注意事项、借用记录等' });
+  note.value = prop?.note || '';
+  const imgWrap = propImagePicker(imgs);
+
+  openModal({
+    title: editing ? '编辑道具' : '登记拍摄道具',
+    wide: true,
+    body: el('div', { class: 'modal-body' },
+      el('div', { class: 'field' }, el('label', {}, '道具名称'), name),
+      el('div', { class: 'field-row' },
+        el('div', { class: 'field' }, el('label', {}, '分类'), category),
+        el('div', { class: 'field' }, el('label', {}, '数量'), quantity),
+      ),
+      el('div', { class: 'field-row' },
+        el('div', { class: 'field' }, el('label', {}, '存放位置'), location),
+        el('div', { class: 'field' }, el('label', {}, '状态'), status),
+      ),
+      el('div', { class: 'field' }, el('label', {}, '照片'), imgWrap),
+      el('div', { class: 'field' }, el('label', {}, '标签'), tags),
+      el('div', { class: 'field' }, el('label', {}, '备注'), note),
+    ),
+    footer: [
+      el('button', { class: 'btn btn-ghost', onclick: () => closeModal() }, '取消'),
+      el('button', {
+        class: 'btn btn-primary',
+        onclick: async () => {
+          if (!name.value.trim()) return toast('请填写道具名称', 'err');
+          const body = {
+            name: name.value, category: category.value, quantity: quantity.value,
+            location: location.value, status: status.value, tags: tags.value,
+            note: note.value, images: imgs.map(x => x.name),
+          };
+          try {
+            if (editing) await api('/props/' + prop.id, { method: 'PATCH', body });
+            else await api('/props', { method: 'POST', body });
+            closeModal();
+            toast(editing ? '道具已更新' : '道具已登记');
+            loadProps();
+            refreshStats();
+          } catch (e) { toast(e.message, 'err'); }
+        },
+      }, editing ? '保存' : '登记'),
+    ],
+  });
+  setTimeout(() => name.focus(), 60);
+}
+
+async function openPropDetail(id) {
+  let data;
+  try { data = await api('/props/' + id); } catch (e) { return toast(e.message, 'err'); }
+  const p = data.prop;
+  const canEdit = p.created_by === S.user.id || S.user.role === 'admin';
+  let imgs = [];
+  try { imgs = JSON.parse(p.images || '[]'); } catch { /* ignore */ }
+
+  const body = el('div', { class: 'modal-body' },
+    el('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+      el('span', { class: `pill prop-st st-${p.status}` }, PROP_STATUS_LABEL[p.status] || p.status),
+      el('span', { class: 'pill' }, p.category || '其他'),
+      el('span', { class: 'pill' }, `× ${p.quantity}`),
+      p.location ? el('span', { class: 'pill' }, `⌖ ${p.location}`) : null,
+    ),
+    el('h3', { style: { fontSize: '17px', fontWeight: 650, lineHeight: 1.4 } }, p.name),
+    imgs.length
+      ? el('div', { class: 'rq-imgs', style: { marginTop: '4px' } },
+          ...imgs.map(n => el('a', {
+            class: 'rq-img', target: '_blank', rel: 'noopener',
+            href: mediaUrl(`/api/props/img/${encodeURIComponent(n)}`), title: '点击查看大图',
+          }, el('img', { src: mediaUrl(`/api/props/img/${encodeURIComponent(n)}`), alt: '', loading: 'lazy' }))))
+      : null,
+    p.note ? el('p', { style: { fontSize: '12.5px', color: 'var(--tx2)', lineHeight: 1.75, marginTop: '8px', whiteSpace: 'pre-wrap' } }, p.note) : null,
+    p.tags ? el('div', { style: { display: 'flex', gap: '6px', marginTop: '10px', flexWrap: 'wrap' } },
+      ...p.tags.split(',').filter(Boolean).map(t => el('span', { class: 'pill' }, t))) : null,
+    el('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '16px', fontSize: '11.5px', color: 'var(--tx3)' } },
+      avatarMini(p.creator_name, p.creator_color),
+      el('span', {}, `${p.creator_name || '—'} 登记 · ${timeAgo(p.created_at)}`),
+    ),
+  );
+
+  const footer = [el('button', { class: 'btn btn-ghost', onclick: () => closeModal() }, '关闭')];
+  if (canEdit) {
+    footer.push(el('button', {
+      class: 'btn btn-ghost',
+      onclick: () => openPropModal(p),
+    }, '编辑'));
+    footer.push(el('button', {
+      class: 'btn btn-danger',
+      onclick: async () => {
+        if (!await confirmDialog({ title: '删除道具', message: `确定要删除「${p.name}」吗？此操作不可恢复。`, confirmText: '删除', danger: true })) return;
+        try {
+          await api('/props/' + p.id, { method: 'DELETE' });
+          closeModal();
+          toast('道具已删除');
+          loadProps();
+          refreshStats();
+        } catch (e) { toast(e.message, 'err'); }
+      },
+    }, '删除'));
+  }
+  openModal({ title: '道具详情', body, footer });
+}
+
 function openRequestModal() {
   const imgs = [];   // { name, url }（已上传到服务端）
   const title = el('input', { type: 'text', placeholder: '例如：需要 3 条厨房收纳的痛点开场', maxlength: 80 });
