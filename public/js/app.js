@@ -267,12 +267,47 @@ function bindGlobal() {
 
   const onNav = e => {
     const btn = e.target.closest('button[data-view]');
-    if (btn) switchView(btn.dataset.view);
+    if (btn) {
+      setMoreSheet(false);
+      switchView(btn.dataset.view);
+    }
   };
   document.getElementById('nav').addEventListener('click', onNav);
   document.getElementById('navMain').addEventListener('click', onNav);
   document.getElementById('navAdmin').addEventListener('click', onNav);
   document.getElementById('mobileNav').addEventListener('click', onNav);
+  const moreSheet = document.getElementById('mMoreSheet');
+  if (moreSheet) moreSheet.addEventListener('click', onNav);
+
+  // 移动端「更多」面板
+  const moreBtn = document.getElementById('mMoreBtn');
+  moreBtn?.addEventListener('click', e => {
+    e.stopPropagation();
+    setMoreSheet(moreSheet?.hidden);
+  });
+  document.getElementById('mMoreMask')?.addEventListener('click', () => setMoreSheet(false));
+  document.getElementById('mMoreClose')?.addEventListener('click', () => setMoreSheet(false));
+
+  // 移动端搜索：折叠为图标，点击展开/收起
+  const mSearchBtn = document.getElementById('mSearchBtn');
+  mSearchBtn?.addEventListener('click', () => {
+    const top = document.querySelector('.top');
+    if (!top) return;
+    const open = top.classList.toggle('search-open');
+    mSearchBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) setTimeout(() => document.getElementById('searchInput')?.focus(), 30);
+    else document.getElementById('searchInput')?.blur();
+  });
+
+  window.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    setMoreSheet(false);
+    const top = document.querySelector('.top');
+    if (top?.classList.contains('search-open')) {
+      top.classList.remove('search-open');
+      mSearchBtn?.setAttribute('aria-expanded', 'false');
+    }
+  });
 
   document.getElementById('searchInput').addEventListener('input', debounce(e => {
     S.q = e.target.value.trim();
@@ -280,6 +315,17 @@ function bindGlobal() {
   }, 300));
   document.getElementById('bulkbar').addEventListener('click', onBulkAction);
   window.addEventListener('pagehide', closeMoveMenu);
+}
+
+/** 移动端「更多」面板显隐 */
+function setMoreSheet(open) {
+  const sheet = document.getElementById('mMoreSheet');
+  const mask = document.getElementById('mMoreMask');
+  const btn = document.getElementById('mMoreBtn');
+  if (!sheet) return;
+  sheet.hidden = !open;
+  if (mask) mask.hidden = !open;
+  btn?.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 
 /* ========================= 身份 ========================= */
@@ -317,12 +363,12 @@ function applyRoleUi() {
   const isAdmin = S.user?.role === 'admin';
   const group = document.getElementById('adminNav');
   if (group) group.hidden = !isAdmin;
-  // 下载记录：非管理员隐藏入口（侧边栏 + 底部移动导航）
+  // 下载记录：非管理员隐藏入口（侧边栏 + 移动端「更多」面板）
   for (const recBtn of document.querySelectorAll('button[data-view="records"]')) {
-    if (recBtn.closest('#mobileNav')) recBtn.hidden = !isAdmin;
+    if (recBtn.closest('#mobileNav') || recBtn.closest('#mMoreSheet')) recBtn.hidden = !isAdmin;
     else recBtn.style.display = isAdmin ? '' : 'none';
   }
-  const m = document.querySelector('#mobileNav [data-view="settings"]');
+  const m = document.querySelector('#mobileNav [data-view="settings"], #mMoreSheet [data-view="settings"]');
   if (m) m.hidden = !isAdmin;
   const mnav = document.getElementById('mobileNav');
   if (mnav) {
@@ -418,6 +464,7 @@ function switchView(view, force = false) {
   }
   S.view = view;
   closeMoveMenu();
+  setMoreSheet(false);
   S.selected.clear();
   if (view === 'library') S.space = 'library';
   else if (view === 'daily') S.space = 'daily';
@@ -425,16 +472,30 @@ function switchView(view, force = false) {
   const meta = VIEW_META[view] || VIEW_META.dashboard;
   $('#viewTitle').textContent = meta.title;
   $('#viewSub').textContent = meta.sub;
-  document.querySelectorAll('#nav button, #navMain button, #navAdmin button, #mobileNav button')
+  document.querySelectorAll('#nav button, #navMain button, #navAdmin button, #mobileNav button, #mMoreSheet button[data-view]')
     .forEach(b => {
       const current = b.dataset.view === view;
       b.classList.toggle('on', current);
       if (current) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
+  // 「更多」入口：处于二级视图时高亮
+  const moreBtn = document.getElementById('mMoreBtn');
+  if (moreBtn) {
+    const on = ['aivideo', 'scripts', 'members', 'records', 'settings'].includes(view);
+    moreBtn.classList.toggle('on', on);
+    if (on) moreBtn.setAttribute('aria-current', 'page');
+    else moreBtn.removeAttribute('aria-current');
+  }
   const showSearch = ['daily', 'library', 'requests', 'props', 'scripts'].includes(view);
   const searchBox = document.querySelector('.search');
   if (searchBox) searchBox.hidden = !showSearch;
+  // 切视图时收起移动端搜索并回到列表顶部（避免保留上一页的滚动位置）
+  const topBar = document.querySelector('.top');
+  if (topBar) topBar.classList.remove('search-open');
+  document.getElementById('mSearchBtn')?.setAttribute('aria-expanded', 'false');
+  const viewEl = $('#view');
+  if (viewEl) viewEl.scrollTop = 0;
   $('#uploadBtn').style.display = ['dashboard', 'records', 'members', 'scripts', 'settings', 'aivideo', 'props'].includes(view) ? 'none' : '';
   S.offset = 0;
   renderToolbar();
