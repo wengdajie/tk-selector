@@ -1218,7 +1218,8 @@ await call('/settings/notify', { method: 'PUT', uid, body: { notify_public_base:
 const hGood = await call('/settings/notify/health', { uid });
 ok(hGood.status === 200 && hGood.data.ok === true, '健康探测能识别可达的公网地址');
 const notifySrc = fs.readFileSync(path.join(root, 'server', 'lib', 'notify.js'), 'utf8');
-ok(notifySrc.includes('AbortSignal.timeout(8000)'), '公网探测超时放宽到 8s，避免冷启动 TLS 误判', '');
+ok(notifySrc.includes('AbortSignal.timeout(3000)') && notifySrc.includes('PROBE_OK_TTL_MS'),
+  '公网探测超时收到 3s 并带结果缓存，避免每条通知阻塞', '');
 const selfHealSrc = fs.readFileSync(path.join(root, 'deploy', 'update-public-base.sh'), 'utf8');
 ok(selfHealSrc.includes('PATH=/usr/local/bin'), '自愈脚本兼容群晖非交互 shell（docker 不在 PATH）', '');
 
@@ -1396,6 +1397,41 @@ for (let i = 0; i < 40; i++) {
   if (fs.existsSync(path.join(env.DATA_DIR, 'media', 'proxies', afterId + '.mp4'))) { afterDone = true; break; }
 }
 ok(afterDone, '坏文件之后队列仍能继续转（未被堵死）');
+
+/* ---------------- v1.26.1：元数据失败标记 / 错误日志 / 写重试 ---------------- */
+// 损坏视频走真实上传链路：不阻断入库，但标记 meta_failed 并跳过体检
+const badUpFd = new FormData();
+badUpFd.append('files', new Blob([Buffer.alloc(2048, 7)], { type: 'video/mp4' }), 'corrupt.mp4');
+badUpFd.append('space', 'daily');
+const badUpRes = await fetch(BASE + '/api/videos/upload', { method: 'POST', headers: { 'x-user-id': uid }, body: badUpFd });
+const badUpData = await badUpRes.json().catch(() => ({}));
+const badUpId = badUpData.items?.[0]?.id;
+ok(badUpRes.ok && !!badUpId, '损坏视频仍可入库（不阻断上传）', String(badUpRes.status));
+const wdb5 = new Database(path.join(env.DATA_DIR, 'app.db'));
+const badUpRow = wdb5.prepare('SELECT meta_failed, qc_status, qc_flags, duration FROM videos WHERE id = ?').get(badUpId);
+wdb5.close();
+ok(badUpRow?.meta_failed === 1 && badUpRow?.qc_status === 'failed' && badUpRow?.qc_flags === 'metafailed',
+  '元数据抽取失败标记 meta_failed 并跳过体检', JSON.stringify(badUpRow));
+ok(Number(badUpRow?.duration) === 0, '元数据失败时 duration 降级为 0', String(badUpRow?.duration));
+
+// errlog：后台错误落盘 + 5 分钟内同模块 ≥5 次打 [ALERT]
+process.env.DATA_DIR = env.DATA_DIR;
+const errlog = require(path.join(root, 'server/lib/errlog.js'));
+for (let i = 0; i < 5; i++) errlog.logTaskError('selftest', new Error('simulated ' + i), 'case');
+const errText = fs.readFileSync(errlog.file, 'utf8');
+ok(errText.includes('[selftest]') && errText.includes('[ALERT] [selftest]'),
+  '后台错误写 errors.log 且 5 分钟内 ≥5 次触发 [ALERT]', String(errText.length));
+fs.rmSync(errlog.file, { force: true });
+
+// withWriteRetry：SQLITE_BUSY 指数退避后成功
+const { withWriteRetry } = require(path.join(root, 'server/lib/dbwrite.js'));
+let retryTries = 0;
+const retryVal = withWriteRetry(() => {
+  retryTries++;
+  if (retryTries < 3) { const e = new Error('database is locked'); e.code = 'SQLITE_BUSY'; throw e; }
+  return 'ok';
+});
+ok(retryVal === 'ok' && retryTries === 3, 'withWriteRetry 对 SQLITE_BUSY 指数退避重试', String(retryTries));
 
 // 6) 没配任何地址时不应产生空链接
 await call('/settings/notify', { method: 'PUT', uid, body: { notify_public_base: '', notify_link_base: '', notify_on_comment: true } });

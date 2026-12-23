@@ -18,41 +18,50 @@ const run = (bin, args, timeout = 60_000) =>
 
 let ffmpegWarned = false;
 
-/** 读取视频元数据；失败返回 null（不阻断入库，前端显示为未知时长） */
+/**
+ * 读取视频元数据；失败返回 null（不阻断入库，前端显示为未知时长）。
+ * 走独立 probe 并发槽 + 失败重试 1 次：批量上传时 ffprobe 偶发超时/资源不足，
+ * 直接放弃会把元数据置空，并触发后续无效的体检/转码。
+ */
 async function probe(file) {
-  try {
-    const out = await run(config.ffprobePath, [
-      '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file,
-    ], 30_000);
-    const j = JSON.parse(out);
-    const v = (j.streams || []).find(s => s.codec_type === 'video') || {};
-    const a = (j.streams || []).find(s => s.codec_type === 'audio');
-    const duration = Number(j.format?.duration || v.duration || 0);
-    // 帧率可能是 "30000/1001" 这种分数
-    let fps = 0;
-    const fpsRaw = v.avg_frame_rate && v.avg_frame_rate !== '0/0' ? v.avg_frame_rate : v.r_frame_rate;
-    if (fpsRaw && String(fpsRaw).includes('/')) {
-      const [n, d] = String(fpsRaw).split('/').map(Number);
-      fps = d ? n / d : 0;
-    } else {
-      fps = Number(fpsRaw) || 0;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const out = await ffspawn.withProbeSlot(() => run(config.ffprobePath, [
+        '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file,
+      ], 30_000));
+      const j = JSON.parse(out);
+      const v = (j.streams || []).find(s => s.codec_type === 'video') || {};
+      const a = (j.streams || []).find(s => s.codec_type === 'audio');
+      const duration = Number(j.format?.duration || v.duration || 0);
+      // 帧率可能是 "30000/1001" 这种分数
+      let fps = 0;
+      const fpsRaw = v.avg_frame_rate && v.avg_frame_rate !== '0/0' ? v.avg_frame_rate : v.r_frame_rate;
+      if (fpsRaw && String(fpsRaw).includes('/')) {
+        const [n, d] = String(fpsRaw).split('/').map(Number);
+        fps = d ? n / d : 0;
+      } else {
+        fps = Number(fpsRaw) || 0;
+      }
+      return {
+        duration: Number.isFinite(duration) ? duration : 0,
+        width: Number(v.width || 0),
+        height: Number(v.height || 0),
+        codec: v.codec_name || '',
+        pixFmt: v.pix_fmt || '',
+        fps: Number.isFinite(fps) ? Number(fps.toFixed(3)) : 0,
+        bitrate: Number(j.format?.bit_rate || 0),
+        videoBitrate: Number(v.bit_rate || 0),
+        hasAudio: !!a,
+      };
+    } catch (e) {
+      lastErr = e;
+      if (attempt === 0) await new Promise(r => setTimeout(r, 800));
     }
-    return {
-      duration: Number.isFinite(duration) ? duration : 0,
-      width: Number(v.width || 0),
-      height: Number(v.height || 0),
-      codec: v.codec_name || '',
-      pixFmt: v.pix_fmt || '',
-      fps: Number.isFinite(fps) ? Number(fps.toFixed(3)) : 0,
-      bitrate: Number(j.format?.bit_rate || 0),
-      videoBitrate: Number(v.bit_rate || 0),
-      hasAudio: !!a,
-    };
-  } catch (e) {
-    const detail = String(e.stderr || e.message || '').trim().split('\n').slice(-2).join(' | ');
-    console.warn('[media] ffprobe 失败，元数据降级为空:', path.basename(file), detail.slice(0, 200));
-    return null;
   }
+  const detail = String(lastErr?.stderr || lastErr?.message || '').trim().split('\n').slice(-2).join(' | ');
+  console.warn('[media] ffprobe 失败（重试后），元数据降级为空:', path.basename(file), detail.slice(0, 200));
+  return null;
 }
 
 /** 抽一帧做封面，返回相对 mediaDir 的路径或 null */

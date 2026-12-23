@@ -62,7 +62,8 @@ ENV NODE_ENV=production \
 EXPOSE 8080
 VOLUME ["/data"]
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+# 低配 NAS 上短时间内 CPU/IO 吃满时 5s 容易误判为 unhealthy → 放宽到 8s/40s
+HEALTHCHECK --interval=30s --timeout=8s --start-period=40s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

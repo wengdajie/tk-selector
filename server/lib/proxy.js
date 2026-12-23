@@ -24,6 +24,8 @@ const execFile = require('util').promisify(require('child_process').execFile);
 const db = require('../db');
 const config = require('../config');
 const ffspawn = require('./ffspawn');
+const { withWriteRetry, withFastFail } = require('./dbwrite');
+const { logTaskError } = require('./errlog');
 
 const TIMEOUT_MS = Math.max(5000, Number(process.env.PROXY_TIMEOUT_MS) || 15 * 60 * 1000);
 const MAX_QUEUE = Math.max(1, Number(process.env.PROXY_MAX_QUEUE) || 30);
@@ -39,7 +41,11 @@ const isReady = id => {
   try { return fs.existsSync(p) && fs.statSync(p).size > 4096; } catch { return false; }
 };
 
-const setState = (id, st) => db.prepare('UPDATE videos SET proxy_state = ? WHERE id = ?').run(st, id);
+// fast=true：HTTP 播放路径用，锁冲突时 150ms 快速失败让调用方回退原片，不阻塞请求
+const setState = (id, st, { fast = false } = {}) => {
+  const write = () => db.prepare('UPDATE videos SET proxy_state = ? WHERE id = ?').run(st, id);
+  return fast ? withFastFail(write) : withWriteRetry(write);
+};
 const pendingCount = () => db.prepare("SELECT COUNT(*) c FROM videos WHERE proxy_state = 'pending'").get().c;
 
 /** HDR 源（HLG / PQ）需要先 tonemap 到 BT.709 SDR，否则播放版会发灰过曝 */
@@ -80,6 +86,7 @@ const ffmpegArgs = async (v, src, out) => [
 
 /** 是否值得转：H.264 + 8-bit + 长边 ≤1080 + ≤4.5Mbps 才直接播原片 */
 function needsProxy(v) {
+  if (v.meta_failed) return false;   // 元数据缺失的素材不转码：避免对未知编码/时长强行解码
   const dur = Number(v.duration) || 0;
   const bps = dur > 0 ? (Number(v.size) * 8) / dur : 0;
   const tall = Math.max(Number(v.width) || 0, Number(v.height) || 0);
@@ -160,18 +167,18 @@ async function tick() {
 /**
  * 入队（幂等）。maxWaitMs > 0 时最多等这么久看能否转完。
  */
-function queue(id, { maxWaitMs = 0, force = false } = {}) {
+function queue(id, { maxWaitMs = 0, force = false, fastWrite = false } = {}) {
   if (!enabled) return Promise.resolve({ ok: false, disabled: true });
   const v = db.prepare('SELECT * FROM videos WHERE id = ?').get(id);
   if (!v) return Promise.resolve({ ok: false, error: '素材不存在' });
   if (isReady(id)) return Promise.resolve({ ok: true, cached: true });
-  if (!needsProxy(v)) { setState(id, 'skipped'); return Promise.resolve({ ok: true, skipped: true }); }
+  if (!needsProxy(v)) { setState(id, 'skipped', { fast: fastWrite }); return Promise.resolve({ ok: true, skipped: true }); }
   if (!running.has(id) && v.proxy_state !== 'pending') {
     if (!force && pendingCount() >= MAX_QUEUE) {
       wake();
       return Promise.resolve({ ok: false, busy: true, error: '转码队列已满，先用原片播放' });
     }
-    setState(id, 'pending');
+    setState(id, 'pending', { fast: fastWrite });
   }
   wake();
 
@@ -216,26 +223,26 @@ function dropOne(id) {
 
 /** 启动时把「转码中」的残留状态复位（进程被杀的情况） */
 function recoverStale() {
-  const r = db.prepare("UPDATE videos SET proxy_state = 'pending' WHERE proxy_state = 'running'").run();
+  const r = withWriteRetry(() => db.prepare("UPDATE videos SET proxy_state = 'pending' WHERE proxy_state = 'running'").run());
   if (r.changes) console.log(`[proxy] 复位 ${r.changes} 条中断的转码任务`);
 }
 
 function wake() {
   tick().catch(e => {
     state.lastError = e.message;
-    console.warn('[proxy] 队列异常', e.message);
+    logTaskError('proxy', e, '队列异常');
   });
 }
 
 function start() {
   if (!enabled) return;
-  try { gc(); } catch (e) { console.warn('[proxy] 清理失败', e.message); }
+  try { gc(); } catch (e) { logTaskError('proxy', e, '清理失败'); }
   const resume = () => {
     if (ticking) return;
     try {
       recoverStale();
       wake();
-    } catch (err) { console.warn('[proxy] 复位失败', err.message); }
+    } catch (err) { logTaskError('proxy', err, '复位失败'); }
   };
   setInterval(resume, 30000).unref();
   resume();

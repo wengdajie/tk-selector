@@ -7,6 +7,8 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../db');
 const config = require('../config');
+const { withWriteRetry } = require('./dbwrite');
+const { logTaskError } = require('./errlog');
 
 const ROOT = path.resolve(config.mediaDir);
 
@@ -38,10 +40,10 @@ function reconcileMedia() {
       const c = candidates[0];
       try {
         const dailyStatus = v.qc_status === 'skipped' ? 'pending' : v.qc_status;
-        db.prepare('UPDATE videos SET space=?, file_path=?, qc_status=? WHERE id=?')
-          .run(c.space, c.rel, c.space === 'library' ? 'skipped' : dailyStatus, v.id);
+        withWriteRetry(() => db.prepare('UPDATE videos SET space=?, file_path=?, qc_status=? WHERE id=?')
+          .run(c.space, c.rel, c.space === 'library' ? 'skipped' : dailyStatus, v.id));
       } catch (err) {
-        console.warn('[reconcile] 修复失败', v.id, err.message);
+        logTaskError('reconcile', err, `修复失败 ${v.id}`);
         report.missing.push(v.id);
         continue;
       }

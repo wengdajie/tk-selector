@@ -6,6 +6,8 @@ const config = require('../config');
 const media = require('./media');
 const notify = require('./notify');
 const { ingest } = require('./store');
+const { withWriteRetry, isBusyError } = require('./dbwrite');
+const { logTaskError } = require('./errlog');
 const { ymd } = require('./util');
 
 const state = {
@@ -97,13 +99,14 @@ async function scanNow({ reason = 'manual', uploaderId = null } = {}) {
           removeSource: config.scanMode === 'move',
           // 不传 dedupeKey：走内容指纹，同一素材被改名/重传也能识别
         });
-        putScanFile.run(file, stat.size, Math.floor(stat.mtimeMs), video.id, Date.now());
+        withWriteRetry(() => putScanFile.run(file, stat.size, Math.floor(stat.mtimeMs), video.id, Date.now()));
         if (duplicate) result.duplicate++;
         else { result.added++; addedVideos.push(video); }
       } catch (e) {
         result.failed++;
         if (result.errors.length < 20) result.errors.push(`${path.basename(file)}: ${e.message}`);
-        console.warn('[scan] 入库失败:', file, e.message);
+        if (isBusyError(e)) logTaskError('scan', e, path.basename(file));
+        else console.warn('[scan] 入库失败:', file, e.message);
       }
     }
     // 群通知：投递目录有新素材入库（定时扫描没有触发人，显示为「投递目录扫描」）
@@ -118,7 +121,7 @@ async function scanNow({ reason = 'manual', uploaderId = null } = {}) {
   } catch (e) {
     state.lastError = e.message;
     result.error = e.message;
-    console.warn('[scan] 扫描中止:', e.message);
+    logTaskError('scan', e, '扫描中止');
   } finally {
     state.running = false;
     state.lastRunAt = Date.now();

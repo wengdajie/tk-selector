@@ -6,15 +6,16 @@ const path = require('path');
 const db = require('../db');
 const config = require('../config');
 const media = require('./media');
+const { withWriteRetry } = require('./dbwrite');
 const { uuid, ymd, safeName } = require('./util');
 
 const insertVideo = db.prepare(`
   INSERT INTO videos (id,space,title,orig_name,file_path,thumb_path,mime,size,duration,width,height,
                       shoot_date,source,src_path,uploader_id,status,tags,request_id,dedupe_key,created_at,updated_at,
-                      codec,pix_fmt,fps,has_audio,qc_status)
+                      codec,pix_fmt,fps,has_audio,qc_status,qc_flags,meta_failed)
   VALUES (@id,@space,@title,@orig_name,@file_path,@thumb_path,@mime,@size,@duration,@width,@height,
           @shoot_date,@source,@src_path,@uploader_id,@status,@tags,@request_id,@dedupe_key,@created_at,@updated_at,
-          @codec,@pix_fmt,@fps,@has_audio,@qc_status)
+          @codec,@pix_fmt,@fps,@has_audio,@qc_status,@qc_flags,@meta_failed)
 `);
 
 async function copyAcross(src, dest) {
@@ -140,11 +141,14 @@ async function ingest(opts) {
     pix_fmt: meta?.pixFmt || null,
     fps: meta?.fps || null,
     has_audio: meta ? (meta.hasAudio ? 1 : 0) : 1,
-    // 体检只针对投放素材（每日选片）；素材库是资料/参考素材，不排体检队列
-    qc_status: space === 'library' ? 'skipped' : 'pending',
+    // 体检只针对投放素材（每日选片）；素材库是资料/参考素材，不排体检队列。
+    // ffprobe 失败（重试后仍失败）→ meta_failed：标记体检失败并跳过后续体检/转码，避免对空元数据反复跑解码
+    qc_status: space === 'library' ? 'skipped' : (meta ? 'pending' : 'failed'),
+    qc_flags: meta ? '' : 'metafailed',
+    meta_failed: meta ? 0 : 1,
   };
   try {
-    insertVideo.run(row);
+    withWriteRetry(() => insertVideo.run(row));
   } catch (e) {
     // 并发下唯一索引冲突：删掉刚写入的副本，返回已有记录
     if (String(e.message).includes('UNIQUE')) {

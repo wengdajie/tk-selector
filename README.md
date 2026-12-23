@@ -2,6 +2,16 @@
 
 给 TikTok 内容团队用的视频选片 / 素材管理 / 需求协作工具。跑在本地 NAS 上，Docker 单容器部署，数据不出内网。
 
+## v1.26.1 稳定性优化
+
+针对低配 NAS 在批量上传高峰出现的卡顿/重启（`database is locked`、`ffprobe 失败` 刷屏、健康检查超时、看门狗误重启）：
+
+- **ffprobe 限流与重试**：元数据抽取走独立并发槽（`PROBE_CONCURRENCY`，默认 2），失败重试 1 次；仍失败的标 `meta_failed`，跳过体检/转码，不再对空元数据反复解码。
+- **SQLite 抗争抢**：`busy_timeout` 750ms→1s（避免单线程 Node 长锁拖死 HTTP），加 `wal_autocheckpoint`/`journal_size_limit`；后台写入统一 `withWriteRetry` 指数退避重试（最多约 4s）。
+- **后台错误落盘**：qc/proxy/scan/reconcile 的错误写入 `data/logs/errors.log`（256KB 轮转），同一模块 5 分钟内失败 ≥5 次追加 `[ALERT]`。
+- **通知探测**：公网地址探测超时 8s→3s，成功缓存 10 分钟、失败缓存 60s，不再每条通知都阻塞。
+- **健康检查与看门狗**：HEALTHCHECK 超时 5s→8s、start-period 20s→40s；看门狗在「健康检查失败但 HTTP 正常」时先视为资源卡顿，连续 10 次（约 20 分钟）才重启，并对 Docker 不可用日志限频、心跳附带磁盘/可用内存与 ≥92% 磁盘告警。
+
 ## v1.26.0 更新
 
 - **全局 UI 升级**：按 Refactoring UI 的「灰度层级优先、受限刻度、克制用色」重构设计令牌与组件样式（亮/暗双主题），统一按钮、输入框、卡片、列表、指标卡、弹窗、抽屉与提示；主色改为克制的靛蓝实色，提升文字对比度与信息层级。

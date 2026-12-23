@@ -42,18 +42,27 @@ function ffmpegCmd(argv, { withThreads = true } = {}) {
   return { file: config.ffmpegPath, args };
 }
 
-// 所有媒体队列共用 FIFO。直接把释放的名额交给下一项，避免同时唤醒。
-const capacity = Math.min(8, Math.max(1, Math.floor(Number(process.env.MEDIA_CONCURRENCY) || 2)));
-let available = capacity;
-const waiting = [];
-async function withSlot(work) {
-  if (available) available--;
-  else await new Promise(resolve => waiting.push(resolve));
-  try { return await work(); }
-  finally {
-    if (waiting.length) waiting.shift()();
-    else available++;
-  }
+/** 创建 FIFO 并发槽：直接把释放的名额交给下一项，避免同时唤醒。 */
+function makeSlot(capacity) {
+  let available = capacity;
+  const waiting = [];
+  return async function withSlot(work) {
+    if (available) available--;
+    else await new Promise(resolve => waiting.push(resolve));
+    try { return await work(); }
+    finally {
+      if (waiting.length) waiting.shift()();
+      else available++;
+    }
+  };
 }
 
-module.exports = { withSlot, ffmpegCmd, encodeThreads, niceValue };
+// 所有媒体队列共用 FIFO（抽帧/体检/转码/脚本等）
+const capacity = Math.min(8, Math.max(1, Math.floor(Number(process.env.MEDIA_CONCURRENCY) || 2)));
+const withSlot = makeSlot(capacity);
+
+// ffprobe 元数据抽取单独限流：上传高峰时不会出现几十个 ffprobe 同时起、把低配 NAS 打满
+const probeCapacity = Math.min(4, Math.max(1, Math.floor(Number(process.env.PROBE_CONCURRENCY) || 2)));
+const withProbeSlot = makeSlot(probeCapacity);
+
+module.exports = { withSlot, withProbeSlot, ffmpegCmd, encodeThreads, niceValue, capacity, probeCapacity };

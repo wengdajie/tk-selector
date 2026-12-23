@@ -148,17 +148,31 @@ const streamUrl = (v, base) => base + '/api/videos/' + v.id + '/stream';
  * 发图前先确认公网地址真的活着。Cloudflare 快速隧道重启会换随机域名，
  * 旧域名会让钉钉/企微显示裂图——探测失败就退回纯文字通知，不发包裂图。
  */
+// 探测结果缓存：成功 10 分钟内不再重复探测（避免每条通知都阻塞），失败 60s 后重试
+const PROBE_OK_TTL_MS = 10 * 60 * 1000;
+const PROBE_FAIL_TTL_MS = 60 * 1000;
+let probeMemo = null;   // { base, ok, reason, at }
+
 async function probePublicBase(base) {
   if (!base) return { ok: false, reason: '未配置公网访问地址' };
-  try {
-    // 群晖容器冷启动首次 TLS 握手 + DNS 实测约 2.5s，2.5s 阈值会误判公网不可达
-    const res = await fetch(base.replace(/\/+$/, '') + '/healthz', { signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
-    await res.body?.cancel?.();
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, reason: e?.name === 'TimeoutError' ? '探测超时（8s）' : (e?.message || '无法连接') };
+  const clean = base.replace(/\/+$/, '');
+  const now = Date.now();
+  if (probeMemo && probeMemo.base === clean) {
+    const ttl = probeMemo.ok ? PROBE_OK_TTL_MS : PROBE_FAIL_TTL_MS;
+    if (now - probeMemo.at < ttl) return { ok: probeMemo.ok, reason: probeMemo.reason };
   }
+  let result;
+  try {
+    // 超时 8s→3s：群晖冷启动首次 TLS 握手约 2.5s，3s 兼顾不误判且不长时间阻塞通知；
+    // 探测结果有缓存，不会每条通知都探测。
+    const res = await fetch(clean + '/healthz', { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) result = { ok: false, reason: `HTTP ${res.status}` };
+    else { await res.body?.cancel?.(); result = { ok: true, reason: '' }; }
+  } catch (e) {
+    result = { ok: false, reason: e?.name === 'TimeoutError' ? '探测超时（3s）' : (e?.message || '无法连接') };
+  }
+  probeMemo = { base: clean, ok: result.ok, reason: result.reason || '', at: Date.now() };
+  return { ok: probeMemo.ok, reason: probeMemo.reason };
 }
 
 /** 真正发包（带一次重试）；「测试」接口用它拿错误信息 */

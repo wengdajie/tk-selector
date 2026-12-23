@@ -312,7 +312,7 @@ r.get('/videos/:id/play', requireUser, asyncRoute(async (req, res) => {
   let pending = false;
   if (proxy.enabled && !proxy.isReady(v.id) && proxy.needsProxy(v)) {
     try {
-      const result = await proxy.queue(v.id, { maxWaitMs: 4000 });
+      const result = await proxy.queue(v.id, { maxWaitMs: 4000, fastWrite: true });
       pending = !!result.timedOut;
     } catch (e) { console.warn('[play] 播放版排队失败，回退原片', e.message); }
   }

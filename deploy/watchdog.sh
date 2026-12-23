@@ -48,7 +48,18 @@ fi
 echo $$ > "$LOCK/pid"
 trap 'rm -f "$LOCK/pid"; rmdir "$LOCK"' EXIT
 dock() { bounded 30 "$D" "$@"; }
-dock info >/dev/null 2>&1 || { say "Docker 服务不可用"; exit 1; }
+# Docker daemon 无响应时每 10 分钟才记一条，避免每 2 分钟刷屏
+dock_down() {
+  now=$(date +%s)
+  last=$(cat "$DIR/logs/.watchdog-docker-down" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -ge 600 ]; then
+    echo "$now" > "$DIR/logs/.watchdog-docker-down" 2>/dev/null
+    say "Docker 服务不可用"
+  fi
+  exit 1
+}
+dock info >/dev/null 2>&1 || dock_down
 APP_PORT=${TK_PORT:-$(dock port "$C" 8080/tcp 2>/dev/null | head -1 | awk -F: '{print $NF}')}
 curl_health() {
   # 注意：curl 失败时 -w 本身就会输出 000，再加 || echo 会拼成 000000
@@ -81,7 +92,7 @@ recover() {
     sleep 3
     if [ "$(curl_health)" = 200 ]; then
       say "服务已恢复"
-      rm -f "$FAILFILE"
+      rm -f "$FAILFILE" "$DIR/logs/.watchdog-unhealthy"
       return 0
     fi
     tries=$((tries + 1))
@@ -113,7 +124,21 @@ case "$state" in
   running)
     if [ "$health" = unhealthy ] && [ "$streak" -ge 3 ]; then
       case "$(curl_health)" in
-        200) say "镜像异常但 HTTP 正常，暂不重启" ;;
+        200)
+          # HTTP 正常但健康检查失败：多为低配机 CPU/IO 卡顿导致探测偶发超时。
+          # 立即重启会打断正在跑的转码/体检并加重负载——连续 10 次（约 20 分钟）才重启。
+          soft=$(cat "$DIR/logs/.watchdog-unhealthy" 2>/dev/null || echo 0)
+          case "$soft" in ''|*[!0-9]*) soft=0 ;; esac
+          soft=$((soft + 1))
+          echo "$soft" > "$DIR/logs/.watchdog-unhealthy" 2>/dev/null
+          if [ "$soft" -le 1 ] || [ $((soft % 10)) -eq 0 ]; then
+            say "健康检查异常但 HTTP 正常（疑似资源卡顿），连续 ${soft} 次，暂不重启"
+          fi
+          if [ "$soft" -ge 10 ]; then
+            rm -f "$DIR/logs/.watchdog-unhealthy"
+            recover restart "健康检查持续异常且 HTTP 正常 20 分钟"
+          fi
+          ;;
         *) recover restart "健康检查已失败 $streak 次" ;;
       esac
     elif [ "$health" = none ]; then
@@ -128,7 +153,7 @@ case "$state" in
           ;;
       esac
     else
-      rm -f "$FAILFILE"
+      rm -f "$FAILFILE" "$DIR/logs/.watchdog-unhealthy"
     fi
     ;;
   restarting|dead) say "容器状态 $state，请检查启动日志" ;;
@@ -152,7 +177,19 @@ NOW=$(date +%s)
 LAST=$(cat "$BEAT" 2>/dev/null || echo 0)
 if [ $((NOW - LAST)) -ge 3600 ]; then
   echo "$NOW" > "$BEAT" 2>/dev/null
-  say "心跳：容器=${state:-?} 健康=${health:-?} /healthz=$(curl_health)"
+  DISK=$(df -Pk /volume1 2>/dev/null | awk 'NR==2{print $5}' | tr -d '%')
+  [ -n "$DISK" ] || DISK='?'
+  MEM=$(free -m 2>/dev/null | awk 'NR==2{print $7}')
+  [ -n "$MEM" ] || MEM='?'
+  say "心跳：容器=${state:-?} 健康=${health:-?} /healthz=$(curl_health) 磁盘=${DISK}% 内存可用=${MEM}MB"
+  case "$DISK" in
+    ''|*[!0-9]*) : ;;
+    *) [ "$DISK" -ge 92 ] && say "告警：/volume1 磁盘使用率 ${DISK}%（≥92%），请清理素材或扩容" ;;
+  esac
+  case "$MEM" in
+    ''|*[!0-9]*) : ;;
+    *) [ "$MEM" -le 120 ] && say "告警：可用内存仅 ${MEM}MB，可能影响转码/体检" ;;
+  esac
 fi
 
 exit 0

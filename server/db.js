@@ -8,10 +8,15 @@ const { uuid, ymd } = require('./lib/util');
 fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
 fs.mkdirSync(config.mediaDir, { recursive: true });
 
-const db = new Database(config.dbPath, { timeout: 750 });
+// busy_timeout 1s：单线程 Node 不能无限等锁（外部持锁会把 HTTP 也卡死），
+// 750ms 偏短易直接失败；后台写操作另有 withWriteRetry 指数退避重试（总等待 ~3.5s）。
+const db = new Database(config.dbPath, { timeout: 1000 });
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');
 db.pragma('foreign_keys = ON');
+// 每 1000 页（约 4MB）自动 checkpoint，避免 WAL 无限增长；checkpoint 后 WAL 文件上限 8MB
+db.pragma('wal_autocheckpoint = 1000');
+db.pragma('journal_size_limit = 8388608');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -43,6 +48,7 @@ CREATE TABLE IF NOT EXISTS videos (
   tags        TEXT NOT NULL DEFAULT '',
   request_id  TEXT,
   dedupe_key  TEXT,
+  meta_failed INTEGER NOT NULL DEFAULT 0,       -- ffprobe 失败（元数据缺失），跳过体检/转码
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
 );
@@ -231,6 +237,8 @@ const migrations = [
   ['videos', 'proxy_state', 'ALTER TABLE videos ADD COLUMN proxy_state TEXT'],
   // ---- v1.23.0：视频需求支持参考图片 ----
   ['requests', 'images', "ALTER TABLE requests ADD COLUMN images TEXT NOT NULL DEFAULT ''"],
+  // ---- v1.26.1：元数据抽取失败标记（跳过反复体检/转码，降低低配 NAS 高峰负载）----
+  ['videos', 'meta_failed', 'ALTER TABLE videos ADD COLUMN meta_failed INTEGER NOT NULL DEFAULT 0'],
 ];
 for (const [table, col, sql] of migrations) {
   if (!hasColumn(table, col)) {
