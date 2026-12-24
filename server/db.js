@@ -52,9 +52,9 @@ CREATE TABLE IF NOT EXISTS videos (
   created_at  INTEGER NOT NULL,
   updated_at  INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_videos_space_date ON videos(space, shoot_date DESC);
 CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_videos_dedupe ON videos(dedupe_key) WHERE dedupe_key IS NOT NULL;
+-- 注：(space, shoot_date) 索引由 v1.27.0 的 (space, shoot_date DESC, status) 覆盖索引取代
 
 CREATE TABLE IF NOT EXISTS comments (
   id         TEXT PRIMARY KEY,
@@ -239,6 +239,8 @@ const migrations = [
   ['requests', 'images', "ALTER TABLE requests ADD COLUMN images TEXT NOT NULL DEFAULT ''"],
   // ---- v1.26.1：元数据抽取失败标记（跳过反复体检/转码，降低低配 NAS 高峰负载）----
   ['videos', 'meta_failed', 'ALTER TABLE videos ADD COLUMN meta_failed INTEGER NOT NULL DEFAULT 0'],
+  // ---- v1.27.0：每素材下载次数（触发器维护，业绩统计全量口径不再逐条联表）----
+  ['videos', 'download_count', 'ALTER TABLE videos ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0'],
 ];
 for (const [table, col, sql] of migrations) {
   if (!hasColumn(table, col)) {
@@ -252,6 +254,248 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_qc_pending ON videos(created_at) WHERE qc_status='pending' AND space='daily';
   CREATE INDEX IF NOT EXISTS idx_phash_duration ON videos(duration) WHERE phash IS NOT NULL AND phash <> '';
 `);
+
+/* ---------- v1.27.0：读路径索引 + 派生表 + 版本触发器（全部幂等） ----------
+ * 目标：把数据量 N 从请求路径里拿掉。热点查询走覆盖/部分索引，标签/统计走派生表，
+ * 派生表由触发器在任意写入连接上自动维护（含测试/脚本直连 SQL），不依赖应用层自觉。
+ */
+db.exec(`
+  -- 列表默认排序（space + created_at DESC）：原先走 (space, shoot_date) 后临时排序全表
+  CREATE INDEX IF NOT EXISTS idx_videos_space_created ON videos(space, created_at DESC);
+  -- 日期分面：覆盖 status，避免回表
+  CREATE INDEX IF NOT EXISTS idx_videos_space_shoot_status ON videos(space, shoot_date DESC, status);
+  -- 上传者分面与按人筛选
+  CREATE INDEX IF NOT EXISTS idx_videos_space_uploader ON videos(space, uploader_id);
+  -- 阶段筛选 + 默认排序
+  CREATE INDEX IF NOT EXISTS idx_videos_space_stage_created ON videos(space, stage, created_at DESC);
+  -- 状态计数 / 区间计数（space + status）
+  CREATE INDEX IF NOT EXISTS idx_videos_space_status_created ON videos(space, status, created_at DESC);
+  -- 仪表盘：评分相关（全量索引：rating > 0 / BETWEEN 1 AND 5 都能走索引；评分基数小也不占空间）
+  CREATE INDEX IF NOT EXISTS idx_videos_rated_by ON videos(rated_by, updated_at) WHERE rated_by IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_videos_rating ON videos(rating);
+  DROP INDEX IF EXISTS idx_videos_rating_pos;
+  -- 旧 (space, shoot_date) 已被覆盖索引取代
+  DROP INDEX IF EXISTS idx_videos_space_date;
+  -- 仪表盘：体检分布/均值
+  CREATE INDEX IF NOT EXISTS idx_videos_qc_status ON videos(qc_status, space, qc_score);
+  -- 详情页相似素材（原先对 sim_of 全表扫描）
+  CREATE INDEX IF NOT EXISTS idx_videos_sim_of ON videos(sim_of) WHERE sim_of IS NOT NULL;
+  -- 仪表盘/业绩区间聚合覆盖索引（按时间范围 + 空间/上传人/状态/大小/时长/阶段/评分）
+  CREATE INDEX IF NOT EXISTS idx_videos_created_cover
+    ON videos(created_at, space, uploader_id, status, size, duration, stage, rating);
+  -- 业绩分析按上传人分组（GROUP BY uploader_id + 时间范围）：避免回表，直接覆盖
+  CREATE INDEX IF NOT EXISTS idx_videos_uploader_cover
+    ON videos(uploader_id, created_at, space, status, size, duration, stage, rating, download_count);
+  -- 下载关联上传人时的窄覆盖索引（联表不再回宽表；含 created_at 以覆盖时间过滤）
+  CREATE INDEX IF NOT EXISTS idx_videos_id_uploader ON videos(id, uploader_id, space, created_at);
+  -- 下载时间范围聚合覆盖索引（按时间统计 + 去重视频 + 关联用户）
+  CREATE INDEX IF NOT EXISTS idx_downloads_time_cover ON downloads(created_at, video_id, user_id);
+  -- 评论 / 认领的时间与人员筛选
+  CREATE INDEX IF NOT EXISTS idx_comments_created ON comments(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_comments_user ON comments(user_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_claims_created ON request_claims(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_claims_user ON request_claims(user_id, created_at DESC);
+
+  -- 全局数据版本号：写操作经触发器自增，读缓存按版本失效（跨连接一致）
+  CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v INTEGER NOT NULL
+  );
+  INSERT OR IGNORE INTO meta (k, v) VALUES ('data_version', 1);
+
+  -- 按空间汇总量（列表总数快路径、仪表盘/角标容量统计）
+  CREATE TABLE IF NOT EXISTS video_stats (
+    space TEXT PRIMARY KEY,
+    count INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0
+  );
+
+  -- 按空间 × 上传者的素材计数（列表上传者分面 O(1) 读取；uploader_id 空串代表目录投递）
+  CREATE TABLE IF NOT EXISTS video_uploader_stats (
+    space       TEXT NOT NULL,
+    uploader_id TEXT NOT NULL,
+    count       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (space, uploader_id)
+  ) WITHOUT ROWID;
+
+  -- 标签倒排表（分面与按标签筛选不再扫全表 / LIKE 逗号串）
+  CREATE TABLE IF NOT EXISTS video_tags (
+    video_id TEXT NOT NULL,
+    space    TEXT NOT NULL,
+    tag      TEXT NOT NULL,
+    PRIMARY KEY (video_id, tag)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS idx_video_tags_space_tag ON video_tags(space, tag);
+  CREATE INDEX IF NOT EXISTS idx_video_tags_tag ON video_tags(tag, video_id);
+`);
+
+/* ---- 派生表维护触发器（幂等） ---- */
+db.exec(`
+  CREATE TRIGGER IF NOT EXISTS trg_vstats_ai AFTER INSERT ON videos BEGIN
+    INSERT INTO video_stats(space, count, bytes) VALUES (new.space, 1, COALESCE(new.size, 0))
+    ON CONFLICT(space) DO UPDATE SET count = count + 1, bytes = bytes + excluded.bytes;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_vstats_ad AFTER DELETE ON videos BEGIN
+    UPDATE video_stats SET count = count - 1, bytes = bytes - COALESCE(old.size, 0)
+    WHERE space = old.space;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_vstats_au AFTER UPDATE OF space, size ON videos
+  WHEN old.space <> new.space OR old.size <> new.size BEGIN
+    UPDATE video_stats SET count = count - 1, bytes = bytes - COALESCE(old.size, 0)
+    WHERE space = old.space;
+    INSERT INTO video_stats(space, count, bytes) VALUES (new.space, 1, COALESCE(new.size, 0))
+    ON CONFLICT(space) DO UPDATE SET count = count + 1, bytes = bytes + excluded.bytes;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS trg_video_tags_ai AFTER INSERT ON videos WHEN new.tags <> '' BEGIN
+    INSERT OR IGNORE INTO video_tags(video_id, space, tag)
+    WITH RECURSIVE split(rest, tag) AS (
+      SELECT COALESCE(new.tags, '') || ',', ''
+      UNION ALL
+      SELECT substr(rest, instr(rest, ',') + 1), substr(rest, 1, instr(rest, ',') - 1)
+      FROM split WHERE rest <> ''
+    )
+    SELECT new.id, new.space, trim(tag) FROM split WHERE trim(tag) <> '';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_video_tags_au AFTER UPDATE OF tags, space ON videos BEGIN
+    DELETE FROM video_tags WHERE video_id = old.id;
+    INSERT OR IGNORE INTO video_tags(video_id, space, tag)
+    WITH RECURSIVE split(rest, tag) AS (
+      SELECT COALESCE(new.tags, '') || ',', ''
+      UNION ALL
+      SELECT substr(rest, instr(rest, ',') + 1), substr(rest, 1, instr(rest, ',') - 1)
+      FROM split WHERE rest <> ''
+    )
+    SELECT new.id, new.space, trim(tag) FROM split WHERE trim(tag) <> '';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_video_tags_ad AFTER DELETE ON videos BEGIN
+    DELETE FROM video_tags WHERE video_id = old.id;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS trg_vupstats_ai AFTER INSERT ON videos BEGIN
+    INSERT INTO video_uploader_stats(space, uploader_id, count) VALUES (new.space, COALESCE(new.uploader_id, ''), 1)
+    ON CONFLICT(space, uploader_id) DO UPDATE SET count = count + 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_vupstats_ad AFTER DELETE ON videos BEGIN
+    UPDATE video_uploader_stats SET count = count - 1
+    WHERE space = old.space AND uploader_id = COALESCE(old.uploader_id, '');
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_vupstats_au AFTER UPDATE OF space, uploader_id ON videos
+  WHEN old.space <> new.space OR COALESCE(old.uploader_id, '') <> COALESCE(new.uploader_id, '') BEGIN
+    UPDATE video_uploader_stats SET count = count - 1
+    WHERE space = old.space AND uploader_id = COALESCE(old.uploader_id, '');
+    INSERT INTO video_uploader_stats(space, uploader_id, count) VALUES (new.space, COALESCE(new.uploader_id, ''), 1)
+    ON CONFLICT(space, uploader_id) DO UPDATE SET count = count + 1;
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS trg_vdl_ai AFTER INSERT ON downloads BEGIN
+    UPDATE videos SET download_count = download_count + 1 WHERE id = new.video_id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_vdl_ad AFTER DELETE ON downloads BEGIN
+    UPDATE videos SET download_count = MAX(0, download_count - 1) WHERE id = old.video_id;
+  END;
+`);
+
+// 首次回填 video_tags（一次性；带标记，后续由触发器维护）
+{
+  const done = db.prepare("SELECT 1 FROM meta WHERE k = 'mig_v127_video_tags'").get();
+  if (!done) {
+    const r = db.prepare(`
+      INSERT OR IGNORE INTO video_tags(video_id, space, tag)
+      WITH RECURSIVE split(id, space, rest, tag) AS (
+        SELECT id, space, COALESCE(tags, '') || ',', ''
+        FROM videos WHERE tags IS NOT NULL AND tags <> ''
+        UNION ALL
+        SELECT id, space, substr(rest, instr(rest, ',') + 1), substr(rest, 1, instr(rest, ',') - 1)
+        FROM split WHERE rest <> ''
+      )
+      SELECT id, space, trim(tag) FROM split WHERE trim(tag) <> ''
+    `).run();
+    db.prepare("INSERT INTO meta(k, v) VALUES ('mig_v127_video_tags', 1) ON CONFLICT(k) DO UPDATE SET v = 1").run();
+    if (r.changes) console.log(`[db] 回填标签索引 ${r.changes} 条`);
+  }
+}
+
+// 每次启动按真值重建统计表（几十毫秒），自愈防漂移
+db.exec(`
+  DELETE FROM video_stats;
+  INSERT INTO video_stats(space, count, bytes)
+  SELECT space, COUNT(*), COALESCE(SUM(size), 0) FROM videos GROUP BY space;
+
+  DELETE FROM video_uploader_stats;
+  INSERT INTO video_uploader_stats(space, uploader_id, count)
+  SELECT space, COALESCE(uploader_id, ''), COUNT(*) FROM videos GROUP BY space, COALESCE(uploader_id, '');
+`);
+
+// 首次回填 videos.download_count（一次性；之后由 downloads 触发器增量维护）
+{
+  if (!db.prepare("SELECT 1 FROM meta WHERE k = 'mig_v127_download_count'").get()) {
+    db.exec("UPDATE videos SET download_count = (SELECT COUNT(*) FROM downloads d WHERE d.video_id = videos.id)");
+    db.prepare("INSERT INTO meta(k, v) VALUES ('mig_v127_download_count', 1) ON CONFLICT(k) DO UPDATE SET v = 1").run();
+    console.log('[db] 回填 videos.download_count');
+  }
+}
+
+// 数据版本触发器：任一相关表写入都让数据版本 +1（读缓存据此立即失效）
+for (const t of ['videos', 'comments', 'downloads', 'requests', 'request_claims', 'users',
+  'ai_video_jobs', 'ai_downloads', 'scripts', 'props']) {
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_ver_${t}_ai AFTER INSERT ON ${t} BEGIN
+      UPDATE meta SET v = v + 1 WHERE k = 'data_version';
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_ver_${t}_au AFTER UPDATE ON ${t} BEGIN
+      UPDATE meta SET v = v + 1 WHERE k = 'data_version';
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_ver_${t}_ad AFTER DELETE ON ${t} BEGIN
+      UPDATE meta SET v = v + 1 WHERE k = 'data_version';
+    END;
+  `);
+}
+
+// FTS5 trigram 搜索索引：>=3 字符的子串搜索走全文索引（O(匹配)），1–2 字短词仍回退 LIKE
+let ftsReady = false;
+try {
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS videos_fts USING fts5(
+      title, orig_name, tags, content='videos', content_rowid='rowid', tokenize='trigram'
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_vfts_ai AFTER INSERT ON videos BEGIN
+      INSERT INTO videos_fts(rowid, title, orig_name, tags)
+      VALUES (new.rowid, new.title, new.orig_name, new.tags);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_vfts_ad AFTER DELETE ON videos BEGIN
+      INSERT INTO videos_fts(videos_fts, rowid, title, orig_name, tags)
+      VALUES ('delete', old.rowid, old.title, old.orig_name, old.tags);
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_vfts_au AFTER UPDATE OF title, orig_name, tags ON videos BEGIN
+      INSERT INTO videos_fts(videos_fts, rowid, title, orig_name, tags)
+      VALUES ('delete', old.rowid, old.title, old.orig_name, old.tags);
+      INSERT INTO videos_fts(rowid, title, orig_name, tags)
+      VALUES (new.rowid, new.title, new.orig_name, new.tags);
+    END;
+  `);
+  if (!db.prepare("SELECT 1 FROM meta WHERE k = 'mig_v127_fts'").get()) {
+    const t0 = Date.now();
+    db.exec("INSERT INTO videos_fts(videos_fts) VALUES('rebuild')");
+    db.prepare("INSERT INTO meta(k, v) VALUES ('mig_v127_fts', 1) ON CONFLICT(k) DO UPDATE SET v = 1").run();
+    console.log(`[db] FTS 搜索索引已构建（${Date.now() - t0}ms）`);
+  }
+  ftsReady = true;
+} catch (e) {
+  console.warn('[db] FTS5 搜索索引不可用，搜索回退 LIKE:', e.message);
+}
+db.ftsReady = ftsReady;
+
+// 首次建完索引后跑一次 ANALYZE，让查询规划器有统计信息（之后由 SQLite 自动维护统计）
+try {
+  if (!db.prepare("SELECT 1 FROM meta WHERE k = 'mig_v127_analyze'").get()) {
+    db.exec('ANALYZE');
+    db.prepare("INSERT INTO meta(k, v) VALUES ('mig_v127_analyze', 1) ON CONFLICT(k) DO UPDATE SET v = 1").run();
+    console.log('[db] 已执行 ANALYZE（查询规划统计）');
+  }
+} catch (e) {
+  console.warn('[db] ANALYZE 失败（不影响功能）:', e.message);
+}
 
 // ---- v1.9.0：素材库不再参与投放体检（存量排队项标记为 skipped，幂等）----
 {

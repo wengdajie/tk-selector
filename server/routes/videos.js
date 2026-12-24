@@ -9,6 +9,7 @@ const config = require('../config');
 const media = require('../lib/media');
 const notify = require('../lib/notify');
 const { ingest } = require('../lib/store');
+const readcache = require('../lib/readcache');
 const { requireUser, requireAdmin } = require('../middleware');
 const { uuid, ymd, safeName } = require('../lib/util');
 const { STAGES, STAGE_KEYS, DIMS, normalizeScores, contentScore, normStage } = require('../lib/scoring');
@@ -174,6 +175,64 @@ const LIST_SELECT = `
   FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
 `;
 
+/** 列表页基础查询：关联统计由 enrichVideoRows 一次批量补齐，避免每行 4 个相关子查询 */
+const LIST_BASIC = `
+  SELECT v.*, u.name AS uploader_name, u.color AS uploader_color
+  FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
+`;
+
+/** 批量补齐评论数 / 下载数 / 最近下载人 / 最近下载时间（与旧 LIST_SELECT 字段语义一致） */
+function enrichVideoRows(rows) {
+  if (!rows.length) return rows;
+  const ids = rows.map(v => v.id);
+  const ph = ids.map(() => '?').join(',');
+  const cMap = new Map(db.prepare(
+    `SELECT video_id, COUNT(*) c FROM comments WHERE video_id IN (${ph}) GROUP BY video_id`
+  ).all(...ids).map(r => [r.video_id, r.c]));
+  const dMap = new Map(db.prepare(
+    `SELECT video_id, COUNT(*) c, MAX(created_at) last_at FROM downloads
+     WHERE video_id IN (${ph}) GROUP BY video_id`
+  ).all(...ids).map(r => [r.video_id, r]));
+  const lMap = new Map(db.prepare(`
+    SELECT video_id, name FROM (
+      SELECT d.video_id, u.name AS name,
+             ROW_NUMBER() OVER (PARTITION BY d.video_id ORDER BY d.created_at DESC) AS rn
+      FROM downloads d JOIN users u ON u.id = d.user_id
+      WHERE d.video_id IN (${ph})
+    ) WHERE rn = 1
+  `).all(...ids).map(r => [r.video_id, r.name]));
+  for (const v of rows) {
+    const d = dMap.get(v.id);
+    v.comment_count = cMap.get(v.id) || 0;
+    v.download_count = d?.c || 0;
+    v.last_download_at = d?.last_at ?? null;
+    v.last_downloader_name = lMap.get(v.id) ?? null;
+  }
+  return rows;
+}
+
+/** 标签分面：走物化表 video_tags，不再扫描全表 / 在 JS 里拆分逗号串 */
+function tagFacet(clause, params) {
+  if (!clause) {
+    return db.prepare(`
+      SELECT tag AS name, COUNT(*) AS count FROM video_tags
+      GROUP BY tag ORDER BY count DESC, name ASC LIMIT 24
+    `).all();
+  }
+  if (clause === 'WHERE v.space = @space') {
+    return db.prepare(`
+      SELECT tag AS name, COUNT(*) AS count FROM video_tags WHERE space = @space
+      GROUP BY tag ORDER BY count DESC, name ASC LIMIT 24
+    `).all(params);
+  }
+  return db.prepare(`
+    SELECT vt.tag AS name, COUNT(*) AS count
+    FROM video_tags vt JOIN videos v ON v.id = vt.video_id
+    ${clause}
+    GROUP BY vt.tag ORDER BY count DESC, vt.tag ASC LIMIT 24
+  `).all(params);
+}
+
 function buildFilter(qs) {
   const where = [];
   const p = {};
@@ -186,8 +245,16 @@ function buildFilter(qs) {
   if (qs.status) add('v.status = @status', 'status', qs.status);
   if (qs.requestId) add('v.request_id = @requestId', 'requestId', qs.requestId);
   if (qs.uploaderId) add('v.uploader_id = @uploaderId', 'uploaderId', qs.uploaderId);
-  if (qs.tag) add("(',' || v.tags || ',') LIKE @tag", 'tag', `%,${qs.tag},%`);
-  if (qs.q) add('(v.title LIKE @q OR v.orig_name LIKE @q OR v.tags LIKE @q)', 'q', `%${qs.q}%`);
+  if (qs.tag) add('EXISTS (SELECT 1 FROM video_tags vt WHERE vt.video_id = v.id AND vt.tag = @tag)', 'tag', qs.tag);
+  if (qs.q) {
+    // >=3 个字符走 FTS5 trigram（O(匹配数)）；1–2 字短词保持 LIKE（trigram 不支持）
+    const raw = String(qs.q);
+    if (db.ftsReady && [...raw.trim()].length >= 3) {
+      add('v.rowid IN (SELECT rowid FROM videos_fts WHERE videos_fts MATCH @fts)', 'fts', `"${raw.replace(/"/g, '""')}"`);
+    } else {
+      add('(v.title LIKE @q OR v.orig_name LIKE @q OR v.tags LIKE @q)', 'q', `%${raw}%`);
+    }
+  }
   if (qs.downloadedBy) add('EXISTS (SELECT 1 FROM downloads d WHERE d.video_id = v.id AND d.user_id = @downloadedBy)', 'downloadedBy', qs.downloadedBy);
   if (qs.hasComments === '1') add('EXISTS (SELECT 1 FROM comments c WHERE c.video_id = v.id)', 'hc', 1);
   if (qs.notDownloaded === '1') add('NOT EXISTS (SELECT 1 FROM downloads d WHERE d.video_id = v.id)', 'nd', 1);
@@ -202,7 +269,7 @@ function buildFilter(qs) {
   if (qs.stage && STAGE_KEYS.includes(qs.stage)) add('v.stage = @stage', 'stage', qs.stage);
   if (qs.scored === '1') add('v.score_content IS NOT NULL', 'scored', 1);
 
-  return { clause: where.length ? `WHERE ${where.join(' AND ')}` : '', params: p };
+  return { clause: where.length ? `WHERE ${where.join(' AND ')}` : '', params: p, whereLen: where.length };
 }
 
 const SORTS = {
@@ -214,54 +281,94 @@ const SORTS = {
 }
 
 r.get('/videos', requireUser, (req, res) => {
-  const { clause, params } = buildFilter(req.query);
-  const limit = Math.min(Math.max(Number(req.query.limit) || 60, 1), 200);
-  const offset = Math.max(Number(req.query.offset) || 0, 0);
-  const order = SORTS[req.query.sort] || SORTS.newest;
+  const q = req.query;
+  const limit = Math.min(Math.max(Number(q.limit) || 60, 1), 200);
+  const offset = Math.max(Number(q.offset) || 0, 0);
+  const sortKey = SORTS[q.sort] ? q.sort : 'newest';
+  const order = SORTS[sortKey];
 
-  const total = db.prepare(`SELECT COUNT(*) c FROM videos v ${clause}`).get(params).c;
-  const items = db.prepare(`${LIST_SELECT} ${clause} ORDER BY ${order} LIMIT @limit OFFSET @offset`)
-    .all({ ...params, limit, offset });
+  // 缓存键：固定字段顺序（忽略无关键 + 缓存破坏参数）；写操作通过数据版本号立即失效
+  const filterKey = JSON.stringify([
+    q.space || '', q.date || '', q.from || '', q.to || '', q.status || '', q.requestId || '',
+    q.uploaderId || '', q.tag || '', q.q || '', q.downloadedBy || '', q.hasComments || '',
+    q.notDownloaded || '', q.minRating || '', q.starred || '', q.qc || '', q.similar || '',
+    q.stage || '', q.scored || '',
+  ]);
+  const cacheKey = `videos:${limit}:${offset}:${sortKey}:${filterKey}`;
 
-  // 日期分桶（不受 date 条件影响，方便左上角日期切换器）
-  const facetQs = { ...req.query };
-  delete facetQs.date;
-  delete facetQs.from;
-  delete facetQs.to;
-  const f = buildFilter(facetQs);
-  const dates = db.prepare(`
-    SELECT v.shoot_date AS date, COUNT(*) AS count,
-      SUM(CASE WHEN v.status = 'new' THEN 1 ELSE 0 END) AS fresh
-    FROM videos v ${f.clause}
-    GROUP BY v.shoot_date ORDER BY v.shoot_date DESC LIMIT 45
-  `).all(f.params);
+  const payload = readcache.get(cacheKey, 15000, () => {
+    const { clause, params, whereLen } = buildFilter(q);
 
-  const tagWhere = clause ? `${clause} AND v.tags <> ''` : "WHERE v.tags <> ''";
-  const tagRows = db.prepare(`SELECT tags FROM videos v ${tagWhere}`).all(params);
-  const tagCount = new Map();
-  for (const row of tagRows) {
-    for (const t of String(row.tags).split(',').map(s => s.trim()).filter(Boolean)) {
-      tagCount.set(t, (tagCount.get(t) || 0) + 1);
+    // 总数：无筛选 / 仅空间筛选走 video_stats（O(1)），其余走索引统计
+    let total;
+    if (whereLen === 0) {
+      total = db.prepare('SELECT COALESCE(SUM(count), 0) c FROM video_stats').get().c;
+    } else if (whereLen === 1 && clause === 'WHERE v.space = @space') {
+      total = db.prepare('SELECT COALESCE((SELECT count FROM video_stats WHERE space = @space), 0) c').get(params).c;
+    } else {
+      total = db.prepare(`SELECT COUNT(*) c FROM videos v ${clause}`).get(params).c;
     }
-  }
-  const tags = [...tagCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24)
-    .map(([name, count]) => ({ name, count }));
 
-  // 拍摄人员 facet：去掉 uploaderId 自身条件，这样选中某人后还能切回其他人
-  const upQs = { ...req.query };
-  delete upQs.uploaderId;
-  const fu = buildFilter(upQs);
-  const uploaders = db.prepare(`
-    SELECT v.uploader_id AS id,
-           COALESCE(NULLIF(u.name, ''), '目录投递') AS name,
-           COALESCE(u.color, '#7A8699') AS color,
-           COUNT(*) AS count
-    FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
-    ${fu.clause}
-    GROUP BY v.uploader_id ORDER BY count DESC LIMIT 40
-  `).all(fu.params);
+    const items = enrichVideoRows(
+      db.prepare(`${LIST_BASIC} ${clause} ORDER BY ${order} LIMIT @limit OFFSET @offset`)
+        .all({ ...params, limit, offset })
+    ).map(shape);
 
-  res.json({ items: items.map(shape), total, limit, offset, dates, tags, uploaders });
+    // 日期分桶（不受 date 条件影响，方便左上角日期切换器）
+    const facetQs = { ...q };
+    delete facetQs.date;
+    delete facetQs.from;
+    delete facetQs.to;
+    const f = buildFilter(facetQs);
+    const dates = db.prepare(`
+      SELECT v.shoot_date AS date, COUNT(*) AS count,
+        SUM(CASE WHEN v.status = 'new' THEN 1 ELSE 0 END) AS fresh
+      FROM videos v ${f.clause}
+      GROUP BY v.shoot_date ORDER BY v.shoot_date DESC LIMIT 45
+    `).all(f.params);
+
+    const tags = tagFacet(clause, params);
+
+    // 拍摄人员 facet：去掉 uploaderId 自身条件，这样选中某人后还能切回其他人
+    const upQs = { ...q };
+    delete upQs.uploaderId;
+    const fu = buildFilter(upQs);
+    let uploaders;
+    if (fu.whereLen === 0) {
+      // 无筛选：直接汇总物化计数表（O(用户数)）
+      uploaders = db.prepare(`
+        SELECT NULLIF(s.uploader_id, '') AS id,
+               COALESCE(NULLIF(u.name, ''), '目录投递') AS name,
+               COALESCE(u.color, '#7A8699') AS color,
+               SUM(s.count) AS count
+        FROM video_uploader_stats s LEFT JOIN users u ON u.id = s.uploader_id
+        GROUP BY s.uploader_id ORDER BY count DESC LIMIT 40
+      `).all();
+    } else if (fu.whereLen === 1 && fu.clause === 'WHERE v.space = @space') {
+      uploaders = db.prepare(`
+        SELECT NULLIF(s.uploader_id, '') AS id,
+               COALESCE(NULLIF(u.name, ''), '目录投递') AS name,
+               COALESCE(u.color, '#7A8699') AS color,
+               s.count AS count
+        FROM video_uploader_stats s LEFT JOIN users u ON u.id = s.uploader_id
+        WHERE s.space = @space ORDER BY count DESC LIMIT 40
+      `).all(fu.params);
+    } else {
+      uploaders = db.prepare(`
+        SELECT v.uploader_id AS id,
+               COALESCE(NULLIF(u.name, ''), '目录投递') AS name,
+               COALESCE(u.color, '#7A8699') AS color,
+               COUNT(*) AS count
+        FROM videos v LEFT JOIN users u ON u.id = v.uploader_id
+        ${fu.clause}
+        GROUP BY v.uploader_id ORDER BY count DESC LIMIT 40
+      `).all(fu.params);
+    }
+
+    return { items, total, limit, offset, dates, tags, uploaders };
+  });
+
+  res.json(payload);
 });
 
 r.get('/videos/:id', requireUser, (req, res) => {
@@ -599,11 +706,12 @@ r.get('/export.csv', requireUser, (req, res) => {
   let rows;
   if (ids.length) {
     const marks = ids.map(() => '?').join(',');
-    rows = db.prepare(`${LIST_SELECT} WHERE v.id IN (${marks}) ORDER BY v.shoot_date DESC, v.created_at DESC`).all(...ids);
+    rows = db.prepare(`${LIST_BASIC} WHERE v.id IN (${marks}) ORDER BY v.shoot_date DESC, v.created_at DESC`).all(...ids);
   } else {
     const { clause, params } = buildFilter(req.query);
-    rows = db.prepare(`${LIST_SELECT} ${clause} ORDER BY v.shoot_date DESC, v.created_at DESC LIMIT 500`).all(params);
+    rows = db.prepare(`${LIST_BASIC} ${clause} ORDER BY v.shoot_date DESC, v.created_at DESC LIMIT 500`).all(params);
   }
+  rows = enrichVideoRows(rows);
 
   const FLAG_LABEL = {
     noaudio: '无音轨', lowres: '分辨率偏低', lowbitrate: '码率偏低', quiet: '响度偏低',

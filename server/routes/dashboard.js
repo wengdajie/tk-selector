@@ -2,6 +2,7 @@
 const express = require('express');
 const db = require('../db');
 const config = require('../config');
+const readcache = require('../lib/readcache');
 const { requireUser } = require('../middleware');
 const { ymd } = require('../lib/util');
 
@@ -80,10 +81,16 @@ r.get('/dashboard', requireUser, (req, res) => {
   const upSql = uploaderId ? ' AND uploader_id = ?' : '';
   const upArgs = uploaderId ? [uploaderId] : [];
 
+  // 读缓存：按数据版本号失效（写操作立即失效），8 秒最长 TTL；键包含用户 id（mine 字段因人而异）
+  const cacheKey = `dashboard:${req.user.id}:${days}:${since}:${untilExclusive ?? ''}:${uploaderId || ''}`;
+  const payload = readcache.get(cacheKey, 8000, () => {
+
   // ---------- KPI ----------
-  const videosTotal = one('SELECT COUNT(*) c FROM videos');
-  const videosDaily = one("SELECT COUNT(*) c FROM videos WHERE space='daily'");
-  const videosLibrary = one("SELECT COUNT(*) c FROM videos WHERE space='library'");
+  const statsRows = db.prepare('SELECT space, count, bytes FROM video_stats').all();
+  const statsBySpace = new Map(statsRows.map(r => [r.space, r]));
+  const videosTotal = statsRows.reduce((n, r) => n + r.count, 0);
+  const videosDaily = statsBySpace.get('daily')?.count || 0;
+  const videosLibrary = statsBySpace.get('library')?.count || 0;
   const videosToday = one('SELECT COUNT(*) c FROM videos WHERE created_at >= ?', sot);
   const videosWeek = one('SELECT COUNT(*) c FROM videos WHERE created_at >= ?', week);
   const videosPrevWeek = one('SELECT COUNT(*) c FROM videos WHERE created_at >= ? AND created_at < ?', prevWeek, week);
@@ -142,7 +149,7 @@ r.get('/dashboard', requireUser, (req, res) => {
   const fourPlus = one('SELECT COUNT(*) c FROM videos WHERE rating >= 4');
 
   const members = one('SELECT COUNT(*) c FROM users WHERE active=1');
-  const storageBytes = one('SELECT COALESCE(SUM(size),0) c FROM videos');
+  const storageBytes = statsRows.reduce((n, r) => n + r.bytes, 0);
   const pickedCount = one("SELECT COUNT(*) c FROM videos WHERE status='picked'");
 
   // 投放体检
@@ -242,9 +249,14 @@ r.get('/dashboard', requireUser, (req, res) => {
     LIMIT 30
   `).all(named);
   const dlRows = db.prepare(`
-    SELECT v.uploader_id AS id, COUNT(*) AS downloads, COUNT(DISTINCT d.video_id) AS downloaded
-    FROM downloads d JOIN videos v ON v.id = d.video_id
-    WHERE d.created_at >= @since AND v.created_at >= @since${untilNamed('d.created_at')}
+    SELECT v.uploader_id AS id, SUM(x.c) AS downloads, COUNT(*) AS downloaded
+    FROM (
+      SELECT video_id, COUNT(*) AS c FROM downloads
+      WHERE created_at >= @since${untilNamed('created_at')}
+      GROUP BY video_id
+    ) x
+    JOIN videos v ON v.id = x.video_id
+    WHERE v.created_at >= @since${untilNamed('v.created_at')}
     GROUP BY v.uploader_id
   `).all(named);
   const dlMap = new Map(dlRows.map(x => [x.id, x]));
@@ -335,7 +347,7 @@ r.get('/dashboard', requireUser, (req, res) => {
                WHERE rc.user_id=? AND r.status='done'`, me),
   };
 
-  res.json({
+  return {
     generatedAt: Date.now(),
     today,
     days,
@@ -379,7 +391,12 @@ r.get('/dashboard', requireUser, (req, res) => {
     },
     uploaderStats,
     downloadStats,
+  };
   });
+
+  // generatedAt 每次响应取当前时间（缓存命中也反映本次返回时刻）
+  payload.generatedAt = Date.now();
+  res.json(payload);
 });
 
 module.exports = r;

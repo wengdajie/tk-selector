@@ -2,6 +2,7 @@
 const express = require('express');
 const db = require('../db');
 const config = require('../config');
+const readcache = require('../lib/readcache');
 const { requireUser } = require('../middleware');
 const { ymd } = require('../lib/util');
 const scanner = require('../lib/scanner');
@@ -19,26 +20,35 @@ r.get('/stats', requireUser, (req, res) => {
   const sot = startOfToday();
   const one = (sql, ...p) => db.prepare(sql).get(...p)?.c || 0;
 
+  // 计数部分按数据版本缓存；scan 运行态每次都实时读取，不缓存
+  const counts = readcache.get(`stats:${req.user.id}:${today}`, 10000, () => {
+    const statsRows = db.prepare('SELECT space, count, bytes FROM video_stats').all();
+    const bySpace = new Map(statsRows.map(r => [r.space, r]));
+    return {
+      dailyToday: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND shoot_date=?", today),
+      pending: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND status='new'"),
+      library: bySpace.get('library')?.count || 0,
+      requestsOpen: one("SELECT COUNT(*) c FROM requests WHERE status IN ('open','claimed')"),
+      requestsMine: one("SELECT COUNT(DISTINCT request_id) c FROM request_claims WHERE user_id=?", req.user.id),
+      downloadsToday: one('SELECT COUNT(*) c FROM downloads WHERE created_at >= ?', sot),
+      downloadsByMe: one('SELECT COUNT(*) c FROM downloads WHERE user_id=?', req.user.id),
+      members: one('SELECT COUNT(*) c FROM users WHERE active=1'),
+      commentsTotal: one('SELECT COUNT(*) c FROM comments'),
+      scripts: one('SELECT COUNT(*) c FROM scripts'),
+      scriptsDone: one("SELECT COUNT(*) c FROM scripts WHERE status='done'"),
+      props: one('SELECT COUNT(*) c FROM props'),
+      rated: one('SELECT COUNT(*) c FROM videos WHERE rating > 0'),
+      avgRating: db.prepare('SELECT ROUND(AVG(rating),1) v FROM videos WHERE rating > 0').get()?.v || 0,
+      starred5: one('SELECT COUNT(*) c FROM videos WHERE rating = 5'),
+      storageBytes: statsRows.reduce((n, r) => n + r.bytes, 0),
+    };
+  });
+
   res.json({
     today,
     scanDir: config.scanDir,
     scanMode: config.scanMode,
-    dailyToday: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND shoot_date=?", today),
-    pending: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND status='new'"),
-    library: one("SELECT COUNT(*) c FROM videos WHERE space='library'"),
-    requestsOpen: one("SELECT COUNT(*) c FROM requests WHERE status IN ('open','claimed')"),
-    requestsMine: one("SELECT COUNT(DISTINCT request_id) c FROM request_claims WHERE user_id=?", req.user.id),
-    downloadsToday: one('SELECT COUNT(*) c FROM downloads WHERE created_at >= ?', sot),
-    downloadsByMe: one('SELECT COUNT(*) c FROM downloads WHERE user_id=?', req.user.id),
-    members: one('SELECT COUNT(*) c FROM users WHERE active=1'),
-    commentsTotal: one('SELECT COUNT(*) c FROM comments'),
-    scripts: one('SELECT COUNT(*) c FROM scripts'),
-    scriptsDone: one("SELECT COUNT(*) c FROM scripts WHERE status='done'"),
-    props: one('SELECT COUNT(*) c FROM props'),
-    rated: one('SELECT COUNT(*) c FROM videos WHERE rating > 0'),
-    avgRating: db.prepare('SELECT ROUND(AVG(rating),1) v FROM videos WHERE rating > 0').get()?.v || 0,
-    starred5: one('SELECT COUNT(*) c FROM videos WHERE rating = 5'),
-    storageBytes: one('SELECT COALESCE(SUM(size),0) c FROM videos'),
+    ...counts,
     scan: {
       running: scanner.state.running,
       lastRunAt: scanner.state.lastRunAt,
@@ -109,10 +119,24 @@ function memberRows({ from, to, space, role }) {
   for (const r of db.prepare('SELECT user_id id, COUNT(*) n FROM downloads WHERE created_at BETWEEN ? AND ? GROUP BY user_id').all(ms0, ms1)) {
     const u = touch(r.id); if (u) u.downloadsMade = r.n;
   }
-  for (const r of db.prepare(`SELECT v.uploader_id id, COUNT(*) n FROM downloads d
-      JOIN videos v ON v.id = d.video_id
-      WHERE d.created_at BETWEEN ? AND ? ${spV} GROUP BY v.uploader_id`).all(...p)) {
-    const u = touch(r.id); if (u) u.downloadsReceived = r.n;
+  // 全量口径（默认/无日期范围）：用触发器维护的 videos.download_count 汇总，不再逐条联表
+  const dlReceivedRows = (!from && !to)
+    ? db.prepare(`
+        SELECT uploader_id id, COALESCE(SUM(download_count), 0) n
+        FROM videos ${spaceOk ? 'WHERE space = ?' : ''}
+        GROUP BY uploader_id
+      `).all(...(spaceOk ? [space] : []))
+    : db.prepare(`
+        SELECT v.uploader_id id, SUM(x.c) n
+        FROM (
+          SELECT video_id, COUNT(*) c FROM downloads WHERE created_at BETWEEN ? AND ? GROUP BY video_id
+        ) x
+        JOIN videos v ON v.id = x.video_id
+        ${spV ? 'WHERE v.space = ?' : ''}
+        GROUP BY v.uploader_id
+      `).all(...p);
+  for (const r of dlReceivedRows) {
+    const u = touch(r.id); if (u) u.downloadsReceived = r.n || 0;
   }
   for (const r of db.prepare('SELECT user_id id, COUNT(*) n FROM comments WHERE created_at BETWEEN ? AND ? GROUP BY user_id').all(ms0, ms1)) {
     const u = touch(r.id); if (u) u.comments = r.n;
@@ -152,14 +176,15 @@ function memberRows({ from, to, space, role }) {
 }
 
 r.get('/stats/members', requireUser, (req, res) => {
-  const data = memberRows({
+  const opts = {
     from: String(req.query.from || '').slice(0, 10),
     to: String(req.query.to || '').slice(0, 10),
     space: String(req.query.space || 'all'),
     role: String(req.query.role || 'all'),
-  });
-  data.generatedAt = Date.now();
-  res.json(data);
+  };
+  const key = `members:${opts.from}:${opts.to}:${opts.space}:${opts.role}`;
+  const data = readcache.get(key, 8000, () => memberRows(opts));
+  res.json({ ...data, generatedAt: Date.now() });
 });
 
 /** 同一份数据导出 CSV（业绩考核交接用） */

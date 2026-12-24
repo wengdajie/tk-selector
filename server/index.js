@@ -48,6 +48,9 @@ app.set('trust proxy', true);
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
+// 文本响应 gzip（JSON / JS / CSS / HTML 等；视频/图片/zip 自动直通）
+app.use(require('./lib/compress'));
+
 // 简单访问日志
 app.use((req, res, next) => {
   const t = Date.now();
@@ -111,11 +114,19 @@ app.get('/api/scan/status', requireUser, (req, res) => res.json(scanner.state));
 
 // 静态资源
 const publicDir = path.join(config.root, 'public');
+// 带版本号（?v=）的 css/js 内容不可变，可长期强缓存；HTML 与未带版本号的资源仍每次回源校验
+app.use((req, res, next) => {
+  res.locals.assetVersioned = (req.method === 'GET' || req.method === 'HEAD') && !!req.query?.v;
+  next();
+});
 app.use(express.static(publicDir, {
   index: false,
   setHeaders(res, filePath) {
-    // 前端代码必须每次回源校验，否则升级后浏览器还在用缓存的旧 JS/CSS
-    if (/\.(html|css|js|mjs)$/i.test(filePath)) {
+    if (/\.(css|js|mjs)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', res.locals.assetVersioned
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache, must-revalidate');
+    } else if (/\.html$/i.test(filePath)) {
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
     } else {
       res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -155,7 +166,11 @@ const server = app.listen(config.port, config.host, () => {
   console.log(`  数据目录   ${config.dataDir}`);
   console.log(`  媒体目录   ${config.mediaDir}`);
   console.log(`  扫描目录   ${config.scanDir} (${config.scanMode})`);
-  try { require('./lib/reconcile').reconcileMedia(); } catch (e) { console.warn('[reconcile] 启动对账失败:', e.message); }
+  try {
+    // 对账已改为分页异步：小库一次完成，大库逐批让出事件循环，不再阻塞启动与健康检查
+    require('./lib/reconcile').reconcileMedia()
+      .catch(e => console.warn('[reconcile] 启动对账失败:', e.message));
+  } catch (e) { console.warn('[reconcile] 启动对账失败:', e.message); }
   try { require('./lib/proxy').start(); } catch (e) { console.warn('[proxy] 启动失败:', e.message); }
   scanner.startScheduler();
   try { require('./lib/qcworker').start(); } catch (e) { console.warn('[qc] 启动失败:', e.message); }

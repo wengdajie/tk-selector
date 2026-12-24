@@ -1713,7 +1713,7 @@ wr2.close();
 const savedDataDir = process.env.DATA_DIR;
 process.env.DATA_DIR = env.DATA_DIR;
 const { reconcileMedia } = require(path.join(root, 'server', 'lib', 'reconcile.js'));
-const rep = reconcileMedia();
+const rep = await reconcileMedia();
 if (savedDataDir === undefined) delete process.env.DATA_DIR;
 else process.env.DATA_DIR = savedDataDir;
 const fixedRow = mvRow(mvId);
@@ -1991,6 +1991,150 @@ if (doneJob) {
   const afterList = await call('/aivideo/jobs?limit=50', { uid });
   ok(!(afterList.data.items || []).some(j => j.id === doneJob.id), '删除后不再出现在成片列表');
 }
+
+/* ---- v1.27.0：QC timeout 整数修复 / 标签物化 / 统计物化 / 读缓存失效 / gzip 与缓存头 ---- */
+console.log('\n== v1.27.0 读路径与体检回归 ==');
+
+// 1) QC timeout 必须是整数（旧实现 duration*4000 浮点会让 15–75s 视频直接抛 RangeError）
+const { qcTimeout, analyze } = require(path.join(root, 'server', 'lib', 'qc.js'));
+ok(Number.isInteger(qcTimeout(19.546)) && qcTimeout(19.546) === Math.round(19.546 * 4000),
+  '浮点时长生成的体检 timeout 为整数', String(qcTimeout(19.546)));
+ok(qcTimeout(0) === 60000 && qcTimeout(999) === 300000 && qcTimeout(NaN) === 60000,
+  '体检 timeout 下限/上限与非法值兜底正确',
+  JSON.stringify([qcTimeout(0), qcTimeout(999), qcTimeout(NaN)]));
+
+const qcClip = path.join(tmp, 'qc-float.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=12', '-t', '16.3137',
+  '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', qcClip]);
+const qcDirect = await analyze(qcClip, { duration: 16.333333, width: 160, height: 120, codec: 'h264', hasAudio: false });
+ok(qcDirect.ok === true, '浮点时长直接体检不再抛 RangeError', JSON.stringify(qcDirect).slice(0, 140));
+
+// 2) 端到端：上传 16.33s 素材 → 重新排队体检 → 体检成功（旧版本会落入 failed）
+const qcFd = new FormData();
+qcFd.append('files', new Blob([fs.readFileSync(qcClip)], { type: 'video/mp4' }), 'qc-float.mp4');
+qcFd.append('space', 'daily');
+qcFd.append('shootDate', new Date().toISOString().slice(0, 10));
+qcFd.append('title', '浮点时长体检回归');
+const qcUp = await (await fetch(BASE + '/api/videos/upload', {
+  method: 'POST', headers: { 'x-user-id': uid }, body: qcFd,
+})).json();
+const qcVid = qcUp.items?.[0]?.id;
+ok(!!qcVid, '上传浮点时长测试素材', JSON.stringify({ added: qcUp.added, failed: qcUp.failed }));
+const qcDur = Number(qcUp.items?.[0]?.duration);
+ok(qcDur > 15 && qcDur < 75 && !Number.isInteger(qcDur * 4000),
+  '测试素材时长落在旧版 timeout 浮点触发区间', String(qcDur));
+await call('/videos/bulk-qc', { method: 'POST', uid, body: { ids: [qcVid] } });
+let qcRow = null;
+for (let i = 0; i < 120; i++) {
+  const d = await call('/videos/' + qcVid, { uid });
+  qcRow = d.data?.video;
+  if (qcRow && ['done', 'failed'].includes(qcRow.qc_status)) break;
+  await sleep(300);
+}
+ok(qcRow?.qc_status === 'done', '浮点时长视频端到端体检成功',
+  `${qcRow?.qc_status} ${qcRow?.qc_flags || ''}`);
+
+// 3) 标签物化表：按标签筛选 / 分面 / 移库同步空间 / 移除标签 / 删除清理
+const tagWord = '索引唯一标' + Date.now().toString(36);
+await call('/videos/bulk-tags', { method: 'POST', uid, body: { ids: [qcVid], tags: `${tagWord},爆款`, mode: 'add' } });
+const tagList = await call(`/videos?space=daily&limit=200&tag=${encodeURIComponent(tagWord)}`, { uid });
+ok(tagList.data.total >= 1 && (tagList.data.items || []).some(v => v.id === qcVid),
+  '按标签筛选命中物化索引', `${tagList.data.total}`);
+ok((tagList.data.tags || []).some(t => t.name === tagWord && t.count >= 1),
+  '标签分面包含新标签及计数', JSON.stringify((tagList.data.tags || []).slice(0, 3)));
+
+const mvRes = await call('/videos/bulk-move', { method: 'POST', uid, body: { ids: [qcVid], space: 'library' } });
+ok(mvRes.status === 200, '测试素材移入素材库', String(mvRes.status));
+const libTag = await call(`/videos?space=library&limit=200&tag=${encodeURIComponent(tagWord)}`, { uid });
+const dayTag = await call(`/videos?space=daily&limit=200&tag=${encodeURIComponent(tagWord)}`, { uid });
+ok((libTag.data.items || []).some(v => v.id === qcVid) && !(dayTag.data.items || []).some(v => v.id === qcVid),
+  '移库后标签索引同步空间', `lib=${libTag.data.total} daily=${dayTag.data.total}`);
+
+// 4) 列表聚合字段：评论数 / 下载数 / 最近下载人与时间（批量聚合替代相关子查询后语义一致）
+const cmRes = await call(`/videos/${qcVid}/comments`, { method: 'POST', uid, body: { body: '计数校验' } });
+ok(cmRes.status === 201, '列表计数测试：添加评论', String(cmRes.status));
+const dlRes = await call('/downloads', { method: 'POST', uid, body: { videoIds: [qcVid], note: '计数校验' } });
+ok(dlRes.status === 201, '列表计数测试：创建下载批次', String(dlRes.status));
+const libList = await call('/videos?space=library&limit=200', { uid });
+const libItem = (libList.data.items || []).find(v => v.id === qcVid);
+ok(libItem && libItem.comment_count === 1 && libItem.download_count === 1
+  && libItem.last_downloader_name === login.data.user.name
+  && typeof libItem.last_download_at === 'number',
+  '列表关联计数与最近下载字段语义一致',
+  JSON.stringify({ c: libItem?.comment_count, d: libItem?.download_count, who: libItem?.last_downloader_name }));
+
+// 4.5) 搜索：>=3 字符走 FTS5 trigram（含标题更新同步），1–2 字走 LIKE 回退
+const srchClip = path.join(tmp, 'search-sample.mp4');
+execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=12', '-t', '2',
+  '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', srchClip]);
+const srchFd = new FormData();
+srchFd.append('files', new Blob([fs.readFileSync(srchClip)], { type: 'video/mp4' }), 'search-sample.mp4');
+srchFd.append('space', 'daily');
+srchFd.append('shootDate', new Date().toISOString().slice(0, 10));
+srchFd.append('title', '长标题搜索验证素材');
+const srchUp = await (await fetch(BASE + '/api/videos/upload', {
+  method: 'POST', headers: { 'x-user-id': uid }, body: srchFd,
+})).json();
+const srchVid = srchUp.items?.[0]?.id;
+ok(!!srchVid, '上传搜索测试素材', JSON.stringify({ added: srchUp.added, failed: srchUp.failed }));
+if (srchVid) {
+  const q3 = await call('/videos?space=daily&limit=200&q=' + encodeURIComponent('搜索验证'), { uid });
+  ok((q3.data.items || []).some(v => v.id === srchVid) && (q3.data.tags || []).length >= 0,
+    '3 字以上搜索走 FTS 并命中', `total=${q3.data.total}`);
+  const q2 = await call('/videos?space=daily&limit=200&q=' + encodeURIComponent('搜索'), { uid });
+  ok((q2.data.items || []).some(v => v.id === srchVid), '1–2 字短词回退 LIKE 并命中', `total=${q2.data.total}`);
+  await call('/videos/' + srchVid, { method: 'PATCH', uid, body: { title: '改标题后全新名称' } });
+  const qOld = await call('/videos?space=daily&limit=200&q=' + encodeURIComponent('搜索验证'), { uid });
+  const qNew = await call('/videos?space=daily&limit=200&q=' + encodeURIComponent('全新名称'), { uid });
+  ok(!(qOld.data.items || []).some(v => v.id === srchVid) && (qNew.data.items || []).some(v => v.id === srchVid),
+    '修改标题后 FTS 索引同步更新',
+    `old=${qOld.data.total} new=${qNew.data.total}`);
+  await call('/videos/' + srchVid, { method: 'DELETE', uid });
+}
+
+// 4.6) 业绩分析全量口径：下载回执计入 videos.download_count（触发器维护）
+const memAfterDl = await call('/stats/members', { uid });
+const meMem = (memAfterDl.data.items || []).find(x => x.id === uid);
+ok(!!meMem && meMem.downloadsReceived >= 1, '业绩分析全量口径统计到被下载次数',
+  JSON.stringify({ received: meMem?.downloadsReceived }));
+
+// 5) 物化统计表与读缓存失效（写操作经触发器 bump 版本号）
+const vdb = new Database(path.join(env.DATA_DIR, 'app.db'), { readonly: true });
+let statsBefore = null;
+let dashBefore = null;
+try {
+  const truth = vdb.prepare('SELECT COUNT(*) c, COALESCE(SUM(size), 0) b FROM videos').get();
+  const st = await call('/stats', { uid });
+  ok(st.data.storageBytes === truth.b, 'stats.storageBytes 与真值一致', `${st.data.storageBytes} vs ${truth.b}`);
+  const libCount = vdb.prepare("SELECT COUNT(*) c FROM videos WHERE space='library'").get().c;
+  const vsRow = vdb.prepare("SELECT count FROM video_stats WHERE space='library'").get();
+  ok(vsRow && vsRow.count === libCount, 'video_stats 空间计数与真值一致', `${vsRow?.count} vs ${libCount}`);
+  statsBefore = st.data;
+  dashBefore = (await call('/dashboard?days=7', { uid })).data;
+} finally { vdb.close(); }
+
+const qcDelRes = await call('/videos/' + qcVid, { method: 'DELETE', uid });
+ok(qcDelRes.status === 200, '删除浮点时长测试素材', String(qcDelRes.status));
+const statsAfter = (await call('/stats', { uid })).data;
+ok(statsAfter.storageBytes < statsBefore.storageBytes,
+  '删除后统计缓存立即失效', `${statsBefore.storageBytes} -> ${statsAfter.storageBytes}`);
+const dashAfter = (await call('/dashboard?days=7', { uid })).data;
+ok(dashAfter.kpi.videosTotal === dashBefore.kpi.videosTotal - 1,
+  '仪表盘缓存随数据版本立即失效', `${dashBefore.kpi.videosTotal} -> ${dashAfter.kpi.videosTotal}`);
+const vdb2 = new Database(path.join(env.DATA_DIR, 'app.db'), { readonly: true });
+try {
+  const left = vdb2.prepare('SELECT COUNT(*) c FROM video_tags WHERE video_id = ?').get(qcVid).c;
+  ok(left === 0, '删除视频后标签倒排记录同步清理', String(left));
+} finally { vdb2.close(); }
+
+// 6) 静态压缩与版本化强缓存
+const gzCss = await fetch(BASE + '/css/app.css?v=' + pkg.version, { headers: { 'accept-encoding': 'gzip' } });
+ok(gzCss.headers.get('content-encoding') === 'gzip', 'CSS 文本响应启用 gzip 压缩', String(gzCss.headers.get('content-encoding')));
+ok((gzCss.headers.get('cache-control') || '').includes('immutable'), '带版本号的静态资源强缓存 immutable', String(gzCss.headers.get('cache-control')));
+const plainCss = await fetch(BASE + '/css/app.css');
+ok((plainCss.headers.get('cache-control') || '').includes('no-cache'), '未带版本号的资源保持回源校验', String(plainCss.headers.get('cache-control')));
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail) console.log('\n服务端日志片段：\n' + log.slice(-1500));

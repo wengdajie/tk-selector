@@ -86,7 +86,7 @@ async function analyze(absFile, meta = {}) {
   if (hasAudio) args.push('-map', '0:a:0?', '-af', af);
   args.push('-f', 'null', '-');
 
-  const timeout = Math.min(300_000, Math.max(60_000, duration * 4000));
+  const timeout = qcTimeout(duration);
   const { err, stderr } = await runCapture(args, timeout);
 
   const parsed = parseStderr(stderr);
@@ -141,4 +141,15 @@ async function analyze(absFile, meta = {}) {
   };
 }
 
-module.exports = { analyze, FLAG_META };
+/**
+ * 体检超时（毫秒）——必须是整数：execFile 的 timeout 只接受无符号整数。
+ * duration 来自 ffprobe 是浮点秒（如 19.546），直接 duration*4000 会得到 78199.004，
+ * Node 会同步抛 RangeError（v1.27.0 之前 15–75 秒视频体检全部失败的原因）。
+ */
+function qcTimeout(duration) {
+  const d = Number(duration);
+  const ms = Number.isFinite(d) && d > 0 ? d * 4000 : 0;
+  return Math.max(60_000, Math.min(300_000, Math.round(ms)));
+}
+
+module.exports = { analyze, FLAG_META, qcTimeout };
