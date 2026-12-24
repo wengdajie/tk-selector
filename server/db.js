@@ -241,6 +241,8 @@ const migrations = [
   ['videos', 'meta_failed', 'ALTER TABLE videos ADD COLUMN meta_failed INTEGER NOT NULL DEFAULT 0'],
   // ---- v1.27.0：每素材下载次数（触发器维护，业绩统计全量口径不再逐条联表）----
   ['videos', 'download_count', 'ALTER TABLE videos ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0'],
+  // ---- v1.28.0：体检自动补检次数（历史失败记录夜间限额自动重检一次，再失败不再循环）----
+  ['videos', 'qc_retries', 'ALTER TABLE videos ADD COLUMN qc_retries INTEGER NOT NULL DEFAULT 0'],
 ];
 for (const [table, col, sql] of migrations) {
   if (!hasColumn(table, col)) {

@@ -14,6 +14,7 @@ const W = 9;
 const H = 8;
 
 function grabFrame(file, atSec, timeout = 30_000) {
+  // 低优先级：属于体检的一环，后台任务，给交互链路让路
   return ffspawn.withSlot(() => new Promise((resolve, reject) => {
     const { file: bin, args } = ffspawn.ffmpegCmd(
       [
@@ -37,7 +38,7 @@ function grabFrame(file, atSec, timeout = 30_000) {
         resolve(stdout);
       },
     );
-  }));
+  }), { priority: 'low' });
 }
 
 function dhashFromGray(buf) {

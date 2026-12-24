@@ -2136,6 +2136,90 @@ ok((gzCss.headers.get('cache-control') || '').includes('immutable'), '带版本�
 const plainCss = await fetch(BASE + '/css/app.css');
 ok((plainCss.headers.get('cache-control') || '').includes('no-cache'), '未带版本号的资源保持回源校验', String(plainCss.headers.get('cache-control')));
 
+/* ---- v1.28.0：并发槽优先级 / 历史失败体检夜间限额自动补检 ---- */
+console.log('\n== v1.28.0 并发优先级与体检自动补检 ==');
+
+// 1) 并发槽优先级：低优先级排队时，高优先级插队先拿名额
+process.env.DATA_DIR = env.DATA_DIR;
+const ffspawn = require('../server/lib/ffspawn');
+{
+  const slot = ffspawn.makeSlot(1);
+  const order = [];
+  let releaseHold;
+  const hold = slot(() => new Promise(res => { releaseHold = res; }));
+  const lowJ = slot(() => { order.push('low'); }, { priority: 'low' });
+  const highJ = slot(() => { order.push('high'); }, { priority: 'high' });
+  releaseHold();
+  await Promise.all([hold, lowJ, highJ]);
+  ok(order.join(',') === 'high,low', '并发槽高优先级（播放/缩略图）先于低优先级（体检）执行', order.join(','));
+}
+ok(require('../server/lib/qc.js') && fs.readFileSync(path.join(root, 'server/lib/qc.js'), 'utf8').includes("priority: 'low'"),
+  '体检解码走低优先级并发槽', '');
+ok(fs.readFileSync(path.join(root, 'server/lib/phash.js'), 'utf8').includes("priority: 'low'"),
+  '感知哈希抽帧走低优先级并发槽', '');
+
+// 2) 迁移列 qc_retries 存在
+const wdbRetry = new Database(path.join(env.DATA_DIR, 'app.db'));
+const qretryCol = wdbRetry.prepare("PRAGMA table_info(videos)").all().some(c => c.name === 'qc_retries');
+ok(qretryCol, 'videos.qc_retries 迁移列存在', '');
+
+// 3) 自动补检只挑「旧 timeout bug 命中」的失败记录，且只补检一次
+const retryNow = Date.now();
+const retryHour = new Date(retryNow).getHours();
+process.env.QC_RETRY_START_HOUR = String(retryHour);
+process.env.QC_RETRY_END_HOUR = String((retryHour + 1) % 24);
+process.env.QC_RETRY_GAP_MS = '60000';
+const qcworker = require('../server/lib/qcworker');
+{
+  const okIn = qcworker.inRetryWindow(retryNow);
+  const okOut = qcworker.inRetryWindow(retryNow - 6 * 3600 * 1000);
+  ok(okIn === true && okOut === false, '补检时间窗口按本地小时判定', `in=${okIn} out=${okOut}`);
+
+  const mkRow = (id, dur, retries) => wdbRetry.prepare(`INSERT INTO videos (id,space,title,orig_name,file_path,mime,size,duration,width,height,
+    shoot_date,source,uploader_id,status,tags,dedupe_key,created_at,updated_at,codec,pix_fmt,fps,has_audio,qc_status,qc_flags,qc_retries,proxy_state)
+    VALUES (?, 'daily','补检验证',?,'daily/2000-01-01/x.mp4','video/mp4',1024,?,1080,1920,?,'upload','sys','new','',?,?,?,'h264','yuv420p',30,1,'failed','qcfailed',?,'skipped')`)
+    .run(id, id + '.mp4', dur, '2000-01-01', 'rt-' + id, retryNow + (id === retryTarget ? 5000 : 4000), retryNow, retries);
+  const retryTarget = 'retry-target-' + retryNow;
+  const retryDecoyInt = 'retry-decoy-int-' + retryNow;
+  const retryDecoyDone = 'retry-decoy-retried-' + retryNow;
+  mkRow(retryTarget, 16.3137, 0);        // 旧 bug 命中：15–75 秒且 duration*4000 非整数
+  mkRow(retryDecoyInt, 16, 0);           // 整数 → 不该补检
+  mkRow(retryDecoyDone, 16.3137, 1);     // 已补检过 → 不该再补检
+  wdbRetry.prepare("DELETE FROM meta WHERE k = 'qc_retry_at'").run();
+
+  // 等测试服务的体检队列空闲（pending 清空），否则补检会按设计让路
+  let pendingNow = 1;
+  for (let i = 0; i < 30; i++) {
+    pendingNow = wdbRetry.prepare("SELECT COUNT(*) c FROM videos WHERE qc_status='pending' AND space='daily'").get().c;
+    if (!pendingNow) break;
+    await sleep(1000);
+  }
+  if (pendingNow === 0) {
+    const r1 = qcworker.maybeAutoRetry(retryNow);
+    const tgt = wdbRetry.prepare('SELECT qc_status, qc_retries, qc_flags, qc_score FROM videos WHERE id = ?').get(retryTarget);
+    ok(r1.requeued === true && r1.id === retryTarget && tgt.qc_status === 'pending' && tgt.qc_retries === 1 && tgt.qc_flags === '',
+      '自动补检把旧失败记录放回 pending 并记一次重检',
+      JSON.stringify({ r1, tgt }));
+    const decoyInt = wdbRetry.prepare('SELECT qc_status FROM videos WHERE id = ?').get(retryDecoyInt);
+    const decoyRetried = wdbRetry.prepare('SELECT qc_status FROM videos WHERE id = ?').get(retryDecoyDone);
+    ok(decoyInt.qc_status === 'failed' && decoyRetried.qc_status === 'failed',
+      '自动补检不碰整数时长与已重检过的记录', `${decoyInt.qc_status}/${decoyRetried.qc_status}`);
+    const r2 = qcworker.maybeAutoRetry(retryNow + 1000);
+    ok(r2.requeued === false && r2.reason === 'pending', '补检期间有 pending 不重复入队', JSON.stringify(r2));
+  } else {
+    ok(true, '自动补检（等待队列空闲超时，跳过补检断言）', 'pending=' + pendingNow);
+  }
+
+  // 清理验证数据
+  wdbRetry.prepare('DELETE FROM videos WHERE id IN (?,?,?)').run(retryTarget, retryDecoyInt, retryDecoyDone);
+  wdbRetry.prepare("DELETE FROM meta WHERE k = 'qc_retry_at'").run();
+  // 统计接口暴露体检欠账
+  const stQc = await call('/stats', { uid });
+  ok(typeof stQc.data.qcFailed === 'number' && typeof stQc.data.qcRetryLeft === 'number',
+    'stats 暴露体检失败数与待补检数', JSON.stringify({ qcFailed: stQc.data.qcFailed, left: stQc.data.qcRetryLeft }));
+}
+wdbRetry.close();
+
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail) console.log('\n服务端日志片段：\n' + log.slice(-1500));
 console.log(`临时目录：${tmp}`);

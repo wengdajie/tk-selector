@@ -41,6 +41,10 @@ r.get('/stats', requireUser, (req, res) => {
       avgRating: db.prepare('SELECT ROUND(AVG(rating),1) v FROM videos WHERE rating > 0').get()?.v || 0,
       starred5: one('SELECT COUNT(*) c FROM videos WHERE rating = 5'),
       storageBytes: statsRows.reduce((n, r) => n + r.bytes, 0),
+      qcFailed: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND qc_status='failed'"),
+      qcRetryLeft: one(`SELECT COUNT(*) c FROM videos
+        WHERE space='daily' AND qc_status='failed' AND meta_failed=0 AND qc_retries=0 AND qc_flags='qcfailed'
+          AND duration > 15 AND duration < 75 AND duration*4000 <> CAST(duration*4000 AS INTEGER)`),
     };
   });
 

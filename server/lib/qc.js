@@ -13,6 +13,7 @@ const ffspawn = require('./ffspawn');
  * （media.run 成功时只回传 stdout，会丢掉这些分析结果）
  */
 function runCapture(args, timeout) {
+  // 低优先级：体检解码耗时长，必须给播放转码/上传缩略图等交互请求让路
   return ffspawn.withSlot(() => new Promise(resolve => {
     const { file, args: ffArgs } = ffspawn.ffmpegCmd(args);
     execFile(file, ffArgs, {
@@ -20,7 +21,7 @@ function runCapture(args, timeout) {
     }, (err, stdout, stderr) => {
       resolve({ err, stdout: stdout || '', stderr: stderr || '' });
     });
-  }));
+  }), { priority: 'low' });
 }
 
 /** 每项检查的权重，用于算 0-100 的体检分 */

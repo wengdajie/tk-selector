@@ -42,16 +42,22 @@ function ffmpegCmd(argv, { withThreads = true } = {}) {
   return { file: config.ffmpegPath, args };
 }
 
-/** 创建 FIFO 并发槽：直接把释放的名额交给下一项，避免同时唤醒。 */
+/**
+ * 创建带优先级的并发槽（高优先级先拿名额，低优先级只排在后头）。
+ * 高优先级：播放转码、缩略图、脚本/AI 视频等交互链路（默认）。
+ * 低优先级：后台体检/感知哈希（QC），永远给交互链路让路，避免低配机播放被体检堵死。
+ * 同级内保持 FIFO；名额直接交给下一个，避免同时唤醒。
+ */
 function makeSlot(capacity) {
   let available = capacity;
-  const waiting = [];
-  return async function withSlot(work) {
+  const queues = { high: [], low: [] };
+  return async function withSlot(work, { priority = 'high' } = {}) {
     if (available) available--;
-    else await new Promise(resolve => waiting.push(resolve));
+    else await new Promise(resolve => queues[priority === 'low' ? 'low' : 'high'].push(resolve));
     try { return await work(); }
     finally {
-      if (waiting.length) waiting.shift()();
+      const next = queues.high.shift() || queues.low.shift();
+      if (next) next();
       else available++;
     }
   };
@@ -65,4 +71,4 @@ const withSlot = makeSlot(capacity);
 const probeCapacity = Math.min(4, Math.max(1, Math.floor(Number(process.env.PROBE_CONCURRENCY) || 2)));
 const withProbeSlot = makeSlot(probeCapacity);
 
-module.exports = { withSlot, withProbeSlot, ffmpegCmd, encodeThreads, niceValue, capacity, probeCapacity };
+module.exports = { withSlot, withProbeSlot, ffmpegCmd, encodeThreads, niceValue, capacity, probeCapacity, makeSlot };
