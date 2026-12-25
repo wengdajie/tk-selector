@@ -174,6 +174,7 @@ const server = app.listen(config.port, config.host, () => {
   try { require('./lib/proxy').start(); } catch (e) { console.warn('[proxy] 启动失败:', e.message); }
   scanner.startScheduler();
   try { require('./lib/qcworker').start(); } catch (e) { console.warn('[qc] 启动失败:', e.message); }
+  try { require('./lib/metarepair').start(); } catch (e) { console.warn('[metarepair] 启动失败:', e.message); }
   try { require('./lib/aivideo').start(); } catch (e) { console.warn('[aivideo] 启动失败:', e.message); }
 });
 

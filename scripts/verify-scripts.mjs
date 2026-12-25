@@ -212,6 +212,8 @@ const env = {
   DATA_DIR: path.join(tmp, 'data'),
   SCAN_DIR: path.join(tmp, 'watch'),
   SCAN_INTERVAL: '0',
+  QC_RETRY_ENABLED: '0',
+  META_REPAIR_ENABLED: '0',
   AI_BASE_URL: `http://127.0.0.1:${aiPort}/v1`,
   AI_API_KEY: 'sk-mock-key',
   AI_MODEL: 'mock-vision',
@@ -2169,6 +2171,7 @@ const retryHour = new Date(retryNow).getHours();
 process.env.QC_RETRY_START_HOUR = String(retryHour);
 process.env.QC_RETRY_END_HOUR = String((retryHour + 1) % 24);
 process.env.QC_RETRY_GAP_MS = '60000';
+process.env.QC_RETRY_ENABLED = '1';
 const qcworker = require('../server/lib/qcworker');
 {
   const okIn = qcworker.inRetryWindow(retryNow);
@@ -2180,16 +2183,16 @@ const qcworker = require('../server/lib/qcworker');
     VALUES (?, 'daily','补检验证',?,'daily/2000-01-01/x.mp4','video/mp4',1024,?,1080,1920,?,'upload','sys','new','',?,?,?,'h264','yuv420p',30,1,'failed','qcfailed',?,'skipped')`)
     .run(id, id + '.mp4', dur, '2000-01-01', 'rt-' + id, retryNow + (id === retryTarget ? 5000 : 4000), retryNow, retries);
   const retryTarget = 'retry-target-' + retryNow;
-  const retryDecoyInt = 'retry-decoy-int-' + retryNow;
+  const retryDecoyShort = 'retry-decoy-short-' + retryNow;
   const retryDecoyDone = 'retry-decoy-retried-' + retryNow;
-  mkRow(retryTarget, 16.3137, 0);        // 旧 bug 命中：15–75 秒且 duration*4000 非整数
-  mkRow(retryDecoyInt, 16, 0);           // 整数 → 不该补检
+  mkRow(retryTarget, 16, 0);             // v1.29.0 放宽后：15–75 秒整数时长也补检
+  mkRow(retryDecoyShort, 10, 0);         // 时长不在 15–75 秒 → 不该补检
   mkRow(retryDecoyDone, 16.3137, 1);     // 已补检过 → 不该再补检
   wdbRetry.prepare("DELETE FROM meta WHERE k = 'qc_retry_at'").run();
 
   // 等测试服务的体检队列空闲（pending 清空），否则补检会按设计让路
   let pendingNow = 1;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 150; i++) {
     pendingNow = wdbRetry.prepare("SELECT COUNT(*) c FROM videos WHERE qc_status='pending' AND space='daily'").get().c;
     if (!pendingNow) break;
     await sleep(1000);
@@ -2200,18 +2203,18 @@ const qcworker = require('../server/lib/qcworker');
     ok(r1.requeued === true && r1.id === retryTarget && tgt.qc_status === 'pending' && tgt.qc_retries === 1 && tgt.qc_flags === '',
       '自动补检把旧失败记录放回 pending 并记一次重检',
       JSON.stringify({ r1, tgt }));
-    const decoyInt = wdbRetry.prepare('SELECT qc_status FROM videos WHERE id = ?').get(retryDecoyInt);
+    const decoyShort = wdbRetry.prepare('SELECT qc_status FROM videos WHERE id = ?').get(retryDecoyShort);
     const decoyRetried = wdbRetry.prepare('SELECT qc_status FROM videos WHERE id = ?').get(retryDecoyDone);
-    ok(decoyInt.qc_status === 'failed' && decoyRetried.qc_status === 'failed',
-      '自动补检不碰整数时长与已重检过的记录', `${decoyInt.qc_status}/${decoyRetried.qc_status}`);
+    ok(decoyShort.qc_status === 'failed' && decoyRetried.qc_status === 'failed',
+      '自动补检不碰时长越界与已重检过的记录', `${decoyShort.qc_status}/${decoyRetried.qc_status}`);
     const r2 = qcworker.maybeAutoRetry(retryNow + 1000);
     ok(r2.requeued === false && r2.reason === 'pending', '补检期间有 pending 不重复入队', JSON.stringify(r2));
   } else {
-    ok(true, '自动补检（等待队列空闲超时，跳过补检断言）', 'pending=' + pendingNow);
+    ok(false, '体检队列在 150s 内未清空，无法验证自动补检', 'pending=' + pendingNow);
   }
 
   // 清理验证数据
-  wdbRetry.prepare('DELETE FROM videos WHERE id IN (?,?,?)').run(retryTarget, retryDecoyInt, retryDecoyDone);
+  wdbRetry.prepare('DELETE FROM videos WHERE id IN (?,?,?)').run(retryTarget, retryDecoyShort, retryDecoyDone);
   wdbRetry.prepare("DELETE FROM meta WHERE k = 'qc_retry_at'").run();
   // 统计接口暴露体检欠账
   const stQc = await call('/stats', { uid });
@@ -2219,6 +2222,63 @@ const qcworker = require('../server/lib/qcworker');
     'stats 暴露体检失败数与待补检数', JSON.stringify({ qcFailed: stQc.data.qcFailed, left: stQc.data.qcRetryLeft }));
 }
 wdbRetry.close();
+
+/* ---- v1.29.0：历史零时长素材元数据修复 ---- */
+console.log('\n== v1.29.0 元数据修复与补检放宽 ==');
+{
+  process.env.META_REPAIR_START_HOUR = '0';
+  process.env.META_REPAIR_END_HOUR = '24';
+  process.env.META_REPAIR_GAP_MS = '60000';
+  process.env.META_REPAIR_ENABLED = '1';
+  const metarepair = require('../server/lib/metarepair');
+  ok(metarepair.inWindow(retryNow) === true, '元数据修复窗口判定（0–24）', '');
+  const mrDb = new Database(path.join(env.DATA_DIR, 'app.db'));
+  const mrNow = Date.now();
+  const mrId = 'mr-valid-' + mrNow;
+  const mrMissing = 'mr-missing-' + mrNow;
+  const mrDir = path.join(env.DATA_DIR, 'media', 'daily', '2001-01-01');
+  fs.mkdirSync(mrDir, { recursive: true });
+  // 生成一个真实的 H.264 小片段，验证 ffprobe 能补回元数据
+  const srcClip = path.join(tmp, 'cross-clip.mp4');
+  execFileSync('ffmpeg', ['-y', '-hide_banner', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=12', '-t', '2',
+    '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', srcClip]);
+  const mrRel = 'daily/2001-01-01/' + mrId + '.mp4';
+  fs.copyFileSync(srcClip, path.join(env.DATA_DIR, 'media', mrRel));
+  const insMr = mrDb.prepare(`INSERT INTO videos (id,space,title,orig_name,file_path,mime,size,duration,width,height,
+    shoot_date,source,uploader_id,status,tags,dedupe_key,created_at,updated_at,codec,pix_fmt,fps,has_audio,qc_status,qc_flags,qc_retries,meta_failed,proxy_state)
+    VALUES (?, 'daily','元数据修复验证',?,?,'video/mp4',1000,0,0,0,?,'upload','sys','new','',?,?,?,NULL,NULL,NULL,1,'failed','qcfailed',0,0,'skipped')`);
+  insMr.run(mrId, mrId + '.mp4', mrRel, '2001-01-01', 'mr-' + mrId, mrNow + 9000, mrNow + 9000);
+  insMr.run(mrMissing, mrMissing + '.mp4', 'daily/missing/' + mrMissing + '.mp4', '2001-01-01', 'mr-' + mrMissing, mrNow + 8000, mrNow + 8000);
+  mrDb.prepare("DELETE FROM meta WHERE k = 'meta_repair_at'").run();
+  const beforeBroken = mrDb.prepare("SELECT COUNT(*) c FROM videos WHERE space='daily' AND (duration IS NULL OR duration=0) AND COALESCE(meta_failed,0)=0").get().c;
+
+  const rr1 = await metarepair.maybeRepair(mrNow);
+  const fixed = mrDb.prepare('SELECT duration, width, height, codec, qc_status, qc_retries, qc_flags, meta_failed FROM videos WHERE id=?').get(mrId);
+  ok(rr1.repaired === true && rr1.id === mrId && fixed.duration > 1 && fixed.width > 0 && fixed.codec === 'h264'
+    && fixed.qc_status === 'pending' && fixed.qc_retries === 1 && fixed.qc_flags === '' && fixed.meta_failed === 0,
+    '零时长素材重抽元数据并重新排队体检（只一次）', JSON.stringify({ rr1, fixed }));
+
+  mrDb.prepare("DELETE FROM meta WHERE k = 'meta_repair_at'").run();
+  const rr2 = await metarepair.maybeRepair(mrNow);
+  const missRow = mrDb.prepare('SELECT meta_failed, duration FROM videos WHERE id=?').get(mrMissing);
+  ok(rr2.repaired === false && rr2.reason === 'missing' && missRow.meta_failed === 1,
+    '缺失文件的零时长素材标 meta_failed 不再反复挑选', JSON.stringify({ rr2, missRow }));
+
+  mrDb.prepare("DELETE FROM meta WHERE k = 'meta_repair_at'").run();
+  const rr3 = await metarepair.maybeRepair(mrNow);
+  ok(rr3.repaired === false && rr3.reason === 'empty', '无待修素材时返回 empty', JSON.stringify(rr3));
+
+  const stMr = await call('/stats', { uid });
+  ok(typeof stMr.data.metaBroken === 'number' && stMr.data.metaBroken === beforeBroken - 2,
+    'stats.metaBroken 随修复/标记失败递减', `${beforeBroken} -> ${stMr.data.metaBroken}`);
+  ok(typeof stMr.data.qcRetryLeft === 'number' && typeof stMr.data.qcFailed === 'number',
+    'stats 暴露体检欠账字段', JSON.stringify({ qcFailed: stMr.data.qcFailed, left: stMr.data.qcRetryLeft }));
+
+  mrDb.prepare('DELETE FROM videos WHERE id IN (?,?)').run(mrId, mrMissing);
+  mrDb.prepare("DELETE FROM meta WHERE k = 'meta_repair_at'").run();
+  mrDb.close();
+}
 
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail) console.log('\n服务端日志片段：\n' + log.slice(-1500));

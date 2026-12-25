@@ -23,13 +23,13 @@ let ffmpegWarned = false;
  * 走独立 probe 并发槽 + 失败重试 1 次：批量上传时 ffprobe 偶发超时/资源不足，
  * 直接放弃会把元数据置空，并触发后续无效的体检/转码。
  */
-async function probe(file) {
+async function probe(file, { priority = 'high' } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const out = await ffspawn.withProbeSlot(() => run(config.ffprobePath, [
         '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file,
-      ], 30_000));
+      ], 30_000), { priority });
       const j = JSON.parse(out);
       const v = (j.streams || []).find(s => s.codec_type === 'video') || {};
       const a = (j.streams || []).find(s => s.codec_type === 'audio');

@@ -7,7 +7,7 @@ set -e
 
 SRC="${SRC:-http://192.168.1.19:8899}"
 PORT="${PORT:-88}"
-PKG="${PKG:-tk-selector-1.28.0.tar.gz}"
+PKG="${PKG:-tk-selector-1.29.0.tar.gz}"
 DIR="${DIR:-/volume1/docker/tk-selector}"
 WATCH="${WATCH:-/volume1/拍摄投递}"
 LOG=/tmp/tk-selector-install.log
@@ -48,7 +48,7 @@ cat > "$DIR/docker-compose.yml" <<EOF
 services:
   tk-selector:
     build: .
-    image: tk-selector:1.28.0
+    image: tk-selector:1.29.0
     container_name: tk-selector
     restart: unless-stopped
     mem_limit: 768m

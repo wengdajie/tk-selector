@@ -44,7 +44,8 @@ r.get('/stats', requireUser, (req, res) => {
       qcFailed: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND qc_status='failed'"),
       qcRetryLeft: one(`SELECT COUNT(*) c FROM videos
         WHERE space='daily' AND qc_status='failed' AND meta_failed=0 AND qc_retries=0 AND qc_flags='qcfailed'
-          AND duration > 15 AND duration < 75 AND duration*4000 <> CAST(duration*4000 AS INTEGER)`),
+          AND duration > 15 AND duration < 75`),
+      metaBroken: one("SELECT COUNT(*) c FROM videos WHERE space='daily' AND (duration IS NULL OR duration=0) AND COALESCE(meta_failed,0)=0"),
     };
   });
 

@@ -19,9 +19,11 @@ const pickPending = db.prepare(
 );
 const countPending = db.prepare("SELECT COUNT(*) c FROM videos WHERE qc_status = 'pending' AND space = 'daily'");
 
-/* ---------- 历史失败自动补检（v1.28.0）----------
- * 旧版 timeout 浮点 bug 让 15–75 秒的视频体检全部 failed（v1.27.0 已修）。为免人工分批重跑，
- * 体检队列在空闲 + 夜间低峰 + 隔一段时间，自动把一条命中旧 bug 的失败记录放回 pending 再检一次。
+/* ---------- 历史失败自动补检（v1.28.0；v1.29.0 放宽候选）----------
+ * 旧版 timeout 浮点 bug 让 15–75 秒的视频体检全部 failed（v1.27.0 已修）；同期还有少量
+ * 整数时长视频因瞬时资源不足失败。为免人工分批重跑、也不遗漏这些零散失败，
+ * 体检队列在空闲 + 夜间低峰 + 隔一段时间，自动把一条 15–75 秒的失败记录放回 pending 再检一次
+ * （v1.29.0 起不再要求 duration*4000 非整数）。
  * 只补检一次（qc_retries 递增），再失败就停在 failed，不会循环占用 CPU；白天不跑，不抢交互链路。
  */
 const RETRY_GAP_MS = Math.max(60_000, Number(process.env.QC_RETRY_GAP_MS) || 5 * 60 * 1000);
@@ -35,7 +37,6 @@ const pickRetryStmt = db.prepare(`
   WHERE space = 'daily' AND qc_status = 'failed' AND meta_failed = 0
     AND qc_retries = 0 AND qc_flags = 'qcfailed'
     AND duration > 15 AND duration < 75
-    AND duration * 4000 <> CAST(duration * 4000 AS INTEGER)
   ORDER BY created_at DESC LIMIT 1
 `);
 const requeueStmt = db.prepare(`
